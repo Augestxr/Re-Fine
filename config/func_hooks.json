@@ -1,5 +1,6 @@
 {
   "hooks": [
-    { "addr": "0x00012D2C", "note": "value of one 2D (AET) key curve at a time: src/aet_time.cpp keeps what the original only sees every 33 ms" }
+    { "addr": "0x00012D2C", "note": "value of one 2D (AET) key curve at a time: src/aet_time.cpp keeps what the original only sees every 33 ms" },
+    { "addr": "0x00663640", "note": "the song's progress bar, once a frame: src/realtime.cpp runs it on the game's 30 Hz steps, as the original" }
   ]
 }

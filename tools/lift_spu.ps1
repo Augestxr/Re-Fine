@@ -17,13 +17,14 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $tools = Join-Path $root 'external\ps3recomp\tools'
+$work = Join-Path $root 'work'
 $elf = Join-Path $root 'game\EBOOT.elf'
-$images = Join-Path $root 'work\spu_images'
-$active = Join-Path $root 'work\spu_images_active'
-$spu = Join-Path $root 'work\spu'
+$images = Join-Path $work 'spu_images'
+$active = Join-Path $work 'spu_images_active'
+$spu = Join-Path $work 'spu'
 
 # Imagenes que el runtime puede despachar (por nombre de extract_spu_images.py).
-# F tiene una sola imagen, spu_0000_at_00B82180 = synth2 (mismo hash que en F2nd; docs/spu.md).
+# F tiene una sola imagen, spu_0000_at_00B82180 = synth2 (docs/spu.md).
 # Activa desde el hito 4b: el mezclador de audio la arranca como grupo lv2 y sin ella el
 # arranque se interbloquea (docs/hle-log.md).
 $activeNames = @('spu_0000_at_00B82180')   # synth2 (mezclador de audio)
@@ -43,7 +44,7 @@ Run 'lift (todas)' @("$tools\build_spu_workloads.py", '--images', $images, '--li
 
 if ($activeNames.Count -eq 0) {
     # Sin imagenes activas no hay registro: CMake compila los spu_recomp.c y no genera
-    # spu_workloads.c, asi que el runtime no despacha ninguna (igual que synth2 en F2nd).
+    # spu_workloads.c, asi que el runtime no despacha ninguna.
     Write-Host "== registro: ninguna imagen activa (sin spu_workloads.c)"
     Write-Host "Listo: $spu"
     return

@@ -1,0 +1,18 @@
+diff --git a/libs/video/rsx_vk_win.c b/libs/video/rsx_vk_win.c
+--- a/libs/video/rsx_vk_win.c
++++ b/libs/video/rsx_vk_win.c
+@@ -1517,11 +1517,13 @@ void rsx_vk_ui_texture_free(u32 id)
+     vk_ui_unlock();
+ }
+ 
++/* Re:Fine 0199: z to 0. The menu's 3D transforms (perspective, rotateX/Y: src/port_menu/ui/sysui.rcss) give z out of
++ * [0, w], and Vulkan clipped the far half of a tilted card away (run sk3); w, the perspective, stays. */
+ static const char s_ui_vs[] =
+     "cbuffer C : register(b0) { float4x4 M; float2 T; };\n"
+     "struct VI { float2 p : POSITION; float4 c : COLOR; float2 uv : TEXCOORD; };\n"
+     "struct VO { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD; };\n"
+-    "VO main(VI i) { VO o; o.p = mul(M, float4(i.p + T, 0, 1)); o.c = i.c; o.uv = i.uv; return o; }\n";
++    "VO main(VI i) { VO o; o.p = mul(M, float4(i.p + T, 0, 1)); o.p.z = 0; o.c = i.c; o.uv = i.uv; return o; }\n";
+ static const char s_ui_ps[] =
+     "struct VO { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD; };\n"
+     "Texture2D tex : register(t0);\n"

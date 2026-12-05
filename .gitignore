@@ -110,3 +110,7 @@ docs/capturas/
 **/PARAM.PFD
 **/hdd0/
 build_*/
+
+# Button icon pack of the author (not ours to publish; CMakeLists.txt copies three icons into the build)
+Buttons/
+/PS4 BUTTONS - Premium Assets.zip

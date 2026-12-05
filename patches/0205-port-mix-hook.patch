@@ -1,0 +1,25 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -946,6 +946,8 @@ static int audio_ports_next_block(int* untouched, int* partial)
+     return active;
+ }
+ 
++void (*volatile g_port_mix_hook)(float* stereo, u32 frames);   /* Re:Fine 0205 */
++
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
+ static void audio_mix_one_block(void)
+ {
+@@ -1090,6 +1092,12 @@ static void audio_mix_one_block(void)
+ 
+     mutex_unlock(&s_audio_mutex);
+ 
++    /* Re:Fine 0205: the port adds its own sounds (the hold-note sound, src/hold_sound.cpp) to each block, after
++     * the title's ports and before the clip, so the master volume, the mute and AUDIO_WAV see them too. One
++     * block is CELL_AUDIO_BLOCK_SAMPLES stereo frames at 48 kHz; it runs on the mixing thread. NULL: nothing. */
++    { void (*mix)(float*, u32) = g_port_mix_hook;
++      if (mix) mix(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES); }
++
+     /* Clip to [-1.0, 1.0] */
+     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+         if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;

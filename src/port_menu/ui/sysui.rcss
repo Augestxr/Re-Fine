@@ -1,0 +1,138 @@
+/* Re:Fine system screens: "AQUA DECK", third take (2026-11-23, docs/diseno_sysui.md). The save data list and the
+ * dialogs of the console's system, drawn by the port. The author on the takes so far: the first (deep, 3D) was the one he
+ * liked but it was packed and jagged; the second (light, flat) was too white and empty. So: deep again, the 3D wheel
+ * again, with room, and every pane of glass a picture made in code with its edge smoothed inside it ("gen:glass", in
+ * rml_d3d12.cpp), so that tilted cards stay clean on a renderer without anti-aliasing. The save's own icon is shown
+ * near its real size, and under it what the save holds. Sizes in dp (1 dp = 1 px at 1080 lines); what moves is set by
+ * src/port_menu/sysui_skin.cpp from the real clock. Palette: night #04121C, deep #0A2E3A, Miku teal #39C5BB,
+ * aqua #7FE8FF, mist #9FC9CC, paper #F4F1EA, star yellow #FFD23F. */
+body, div, p { display: block; }
+span { display: inline; }
+body {
+    font-family: "Chakra Petch";
+    font-weight: 500;
+    font-size: 22dp;
+    color: #F4F1EA;
+    width: 100%;
+    height: 100%;
+    z-index: -1;                                  /* under the port menu (F1) */
+}
+
+/* ---- the room: deep water and slow light; only gradients that fade to nothing, no edges -------------------- */
+#sy_veil {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    decorator: linear-gradient(to bottom, #04121C 0%, #072634 55%, #0B3A44 100%);
+}
+.bokeh { position: absolute; left: 0; top: 0; width: 420dp; height: 420dp; }
+.bokeh.w { decorator: radial-gradient(circle farthest-side, #7FE8FF38 0%, #7FE8FF12 45%, #7FE8FF00 100%); }
+.bokeh.a { decorator: radial-gradient(circle farthest-side, #39C5BB4D 0%, #39C5BB18 45%, #39C5BB00 100%); }
+.bokeh.g { decorator: radial-gradient(circle farthest-side, #7A6CFF2E 0%, #7A6CFF0F 45%, #7A6CFF00 100%); }
+.bub { position: absolute; left: 0; top: 0; width: 44dp; height: 44dp;
+       decorator: radial-gradient(circle farthest-side at 36% 32%, #FFFFFFB3 0%, #FFFFFF33 20%, #CFFBF700 38%),
+                  radial-gradient(circle farthest-side, #7FE8FF00 0%, #7FE8FF08 65%, #CFFBF744 88%, #CFFBF700 100%); }
+#sy_shine {            /* the light from above, breathing */
+    position: absolute; left: 5%; top: -45%; width: 90%; height: 90%;
+    decorator: radial-gradient(ellipse farthest-side, #7FE8FF26 0%, #7FE8FF0A 50%, #7FE8FF00 100%);
+}
+#sy_ground {           /* a lagoon of light at the bottom */
+    position: absolute; left: -10%; top: 70%; width: 120%; height: 60%;
+    decorator: radial-gradient(ellipse farthest-side, #39C5BB2E 0%, #39C5BB10 50%, #39C5BB00 100%);
+}
+
+/* ---- the head ---------------------------------------------------------------------------------------------- */
+#sy_head { position: absolute; left: 110dp; top: 80dp; width: 900dp; height: 140dp; }
+#sy_title { font-family: "Dela Gothic One"; font-size: 70dp; line-height: 92dp; color: #F4F1EA; }
+#sy_titleline { width: 96dp; height: 6dp; margin-top: 8dp;
+                decorator: linear-gradient(to right, #39C5BB 0%, #7FE8FF 100%); }
+#sy_clockbox { position: absolute; right: 110dp; top: 92dp; width: 300dp; text-align: right; }
+#sy_clock { font-family: "IBM Plex Mono"; font-size: 40dp; color: #F4F1EA; }
+#sy_date { font-size: 16dp; letter-spacing: 4dp; color: #7FE8FF; margin-top: 2dp; }
+#sy_count { position: absolute; left: 114dp; top: 250dp; width: 400dp; font-family: "IBM Plex Mono"; font-size: 20dp; color: #9FC9CC; }
+#sy_count_n { color: #39C5BB; font-size: 30dp; }
+
+/* ---- the wheel: cards of glass on a drum, in 3D ----------------------------------------------------------- */
+#sy_wheel { position: absolute; left: 0; top: 0; width: 100%; height: 100%; perspective: 1700dp; perspective-origin: 24% 54%; }
+.card { position: absolute; left: 110dp; top: 520dp; width: 720dp; height: 150dp; transform-origin: 0% 50%; }
+.card .pane { position: absolute; left: -2dp; top: -2dp; width: 724dp; height: 154dp; }
+.card .ico { position: absolute; left: 22dp; top: 18dp; width: 208dp; height: 116dp; }
+.card .icoblank { position: absolute; left: 24dp; top: 20dp; width: 204dp; height: 112dp;
+                  decorator: radial-gradient(ellipse farthest-side, #39C5BB55 0%, #39C5BB00 100%); }
+.card .plus { position: absolute; left: 106dp; top: 56dp; width: 40dp; height: 40dp; }
+.pb { position: absolute; background-color: #7FE8FF; }
+.plus .pb.h, #sy_hero_plus .pb.h { left: 0; top: 42%; width: 100%; height: 16%; }
+.plus .pb.v, #sy_hero_plus .pb.v { left: 42%; top: 0; width: 16%; height: 100%; }
+.card .t1 { position: absolute; left: 258dp; top: 34dp; width: 430dp; height: 40dp; font-size: 30dp; font-weight: 600;
+            color: #F4F1EA; white-space: nowrap; overflow: hidden; }
+.card .t2 { position: absolute; left: 258dp; top: 80dp; width: 430dp; height: 30dp; font-family: "IBM Plex Mono";
+            font-size: 16dp; color: #9FC9CC; white-space: nowrap; overflow: hidden; }
+.card.sel .t2 { color: #FFD23F; }
+
+/* ---- the panel of the chosen save: its icon near its real size, and what it holds -------------------------- */
+#sy_hero { position: absolute; left: 1060dp; top: 190dp; width: 750dp; height: 760dp; perspective: 1800dp; perspective-origin: 0% 40%; }
+#sy_hero_card { position: absolute; left: 0; top: 0; width: 750dp; height: 760dp; transform-origin: 0% 50%; }
+#sy_hero_frame { position: absolute; left: 0; top: 0; width: 750dp; height: 760dp; }
+#sy_hero_img { position: absolute; left: 44dp; top: 44dp; width: 388dp; height: 215dp; }
+#sy_hero_plus { position: absolute; left: 200dp; top: 120dp; width: 72dp; height: 72dp; display: none; }
+#sy_hero_shine { position: absolute; left: 44dp; top: 44dp; width: 140dp; height: 211dp; opacity: 0;
+                 decorator: linear-gradient(to right, #FFFFFF00 0%, #FFFFFF59 50%, #FFFFFF00 100%); }
+#sy_info { position: absolute; left: 44dp; top: 290dp; width: 662dp; }
+#sy_info_title { font-family: "Dela Gothic One"; font-size: 34dp; line-height: 48dp; color: #F4F1EA; white-space: nowrap; overflow: hidden; }
+#sy_info_sub { font-size: 20dp; color: #7FE8FF; margin-top: 2dp; white-space: nowrap; overflow: hidden; }
+#sy_info_chips { margin-top: 10dp; height: 26dp; font-family: "IBM Plex Mono"; font-size: 16dp; color: #9FC9CC; }
+.chip { display: inline; margin-right: 22dp; }
+#sy_info_detail { display: none; }
+#sy_rule { position: absolute; left: 44dp; top: 440dp; width: 662dp; height: 2dp;
+           decorator: linear-gradient(to right, #7FE8FF66 0%, #7FE8FF00 100%); }
+#sy_stats { position: absolute; left: 44dp; top: 470dp; width: 662dp; height: 250dp; }
+.stat { position: absolute; width: 320dp; height: 110dp; }
+.stat .sl { font-size: 14dp; letter-spacing: 4dp; color: #9FC9CC; }
+.stat .sv { font-family: "Dela Gothic One"; font-size: 36dp; line-height: 54dp; color: #F4F1EA; white-space: nowrap; overflow: hidden; }
+.stat .sv.small { font-family: "Chakra Petch"; font-weight: 600; font-size: 24dp; line-height: 34dp; }
+.stat .ss { font-size: 16dp; color: #39C5BB; white-space: nowrap; overflow: hidden; }
+#st0 { left: 0; top: 0; }
+#st1 { left: 340dp; top: 0; }
+#st2 { left: 0; top: 130dp; }
+#st3 { left: 340dp; top: 130dp; }
+
+/* ---- no saves ------------------------------------------------------------------------------------------------ */
+#sy_empty { position: absolute; left: 110dp; top: 470dp; width: 900dp; height: 200dp; display: none; }
+#sy_empty_text { font-size: 32dp; color: #CFFBF7; }
+
+/* ---- what the buttons do: a row, centred, icons for the device in use (sysui_skin.cpp sets them) ------------- */
+#sy_foot { position: absolute; left: 110dp; bottom: 80dp; width: 620dp; height: 68dp; }
+#sy_foot_glass { position: absolute; left: -2dp; top: -2dp; width: 624dp; height: 72dp; }
+#sy_hints { position: absolute; left: 0; top: 0; width: 100%; height: 68dp; text-align: center; }
+.hint { display: inline-block; height: 68dp; margin: 0 18dp; }
+.ki { display: inline-block; width: 40dp; height: 40dp; margin: 14dp 6dp 0 0; }
+.kt { display: inline-block; height: 32dp; margin: 18dp 8dp 0 0; padding: 0 9dp; font-family: "IBM Plex Mono"; font-size: 16dp;
+      line-height: 32dp; color: #04121C; background-color: #E6F5F5; }
+.hl { display: inline-block; font-size: 22dp; font-weight: 600; line-height: 68dp; color: #F4F1EA; vertical-align: top; }
+body.icons .kt { display: none; }
+body.noicons .ki { display: none; }
+
+/* ---- the dialog: a pane of glass, centred ------------------------------------------------------------------- */
+#sy_msg { position: absolute; left: 0; top: 0; width: 100%; height: 100%; perspective: 1400dp; display: none; }
+#sy_msg_glow { position: absolute; left: 50%; top: 50%; width: 1500dp; height: 800dp; margin-left: -750dp; margin-top: -400dp;
+               decorator: radial-gradient(ellipse farthest-side, #39C5BB33 0%, #39C5BB10 50%, #39C5BB00 100%); }
+#sy_msg_card { position: absolute; left: 50%; top: 50%; width: 1000dp; height: 470dp; margin-left: -500dp; margin-top: -235dp;
+               transform-origin: 50% 50%; }
+#sy_msg_glass { position: absolute; left: -2dp; top: -2dp; width: 1004dp; height: 474dp; }
+#sy_msg_edge { position: absolute; left: 470dp; top: 62dp; width: 60dp; height: 6dp;
+               decorator: linear-gradient(to right, #39C5BB 0%, #7FE8FF 100%); }
+#sy_msg_head { position: absolute; left: 80dp; right: 80dp; top: 94dp; height: 60dp; text-align: center;
+               font-family: "Dela Gothic One"; font-size: 42dp; line-height: 58dp; color: #F4F1EA; white-space: nowrap; }
+#sy_msg_text { position: absolute; left: 80dp; right: 80dp; top: 174dp; height: 150dp; text-align: center;
+               font-size: 22dp; line-height: 32dp; color: #9FC9CC; white-space: pre-line; overflow: hidden; }
+.bar { position: absolute; left: 140dp; right: 140dp; height: 50dp; display: none; }
+#sy_bar0 { top: 260dp; }
+#sy_bar1 { top: 314dp; }
+.bar_t { font-size: 17dp; color: #9FC9CC; height: 24dp; }
+.track { height: 12dp; background-color: #04121C99; }
+.fill { height: 100%; width: 0%; decorator: linear-gradient(to right, #39C5BB 0%, #7FE8FF 100%); }
+#sy_msg_btns { position: absolute; left: 0; width: 100%; bottom: 44dp; height: 68dp; text-align: center; }
+.mbtn { display: inline-block; position: relative; width: 220dp; height: 64dp; margin: 0 14dp; }
+.mbtn .bpane { position: absolute; left: -2dp; top: -2dp; width: 224dp; height: 68dp; }
+.mbin { position: absolute; left: 0; top: 0; width: 100%; height: 64dp; text-align: center; }
+.mbin .ki { margin-top: 12dp; }
+.mbin .kt { margin-top: 16dp; }
+.mbtn .bt { display: inline-block; font-size: 24dp; font-weight: 600; line-height: 64dp; color: #F4F1EA; vertical-align: top; }

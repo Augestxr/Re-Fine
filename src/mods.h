@@ -1,4 +1,4 @@
-// Re:Fine mods (hito 6e, docs/plan_6h.md P1): file replacement in the style of Unleashed.
+// Re:Fine mods (hito 6e, docs/historial/plan_6h.md P1): file replacement in the style of Unleashed.
 //
 // <exe folder>\mods\<folder>\mod.ini   [mod] title, author, version, description, game, priority
 // <exe folder>\mods\<folder>\rom\...   files laid out like the disc's PS3_GAME\USRDIR

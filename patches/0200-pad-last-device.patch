@@ -1,0 +1,55 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -131,6 +131,11 @@ void pad_set_pad_binds(const int src[PORT_BIND_PAD_COUNT])
+ }
+ unsigned pad_raw_sources(void) { return (unsigned)s_raw_sources; }
+ 
++/* Re:Fine 0200: what the player used last, for the buttons the port's screens show (src/port_menu/sysui_skin.cpp):
++ * PAD_DEV_KEYBOARD, or the kind of controller (SDL's type). Set by a key or a button going down. */
++static volatile long s_last_dev = -1;
++int pad_last_device(void) { return (int)s_last_dev; }
++
+ /* Re:Fine 0173 (port_overlay.h): set by the port for the frames the game does not step. */
+ volatile long g_port_pad_hold;
+ /* Re:Fine 0193: set by the port for the frames of a song that are no 30 Hz tick. The song's logic runs every
+@@ -524,6 +529,7 @@ static void pad_poll_keyboard(void)
+     const u8 rx = pad_key_axis(PAD_VK(PORT_BIND_RS_LEFT) || PAD_SCRIPTED('U'), PAD_VK(PORT_BIND_RS_RIGHT) || PAD_SCRIPTED('O'), &un, &up, &ul);
+ 
+     { static int said = 0;
++      if (btns) s_last_dev = PAD_DEV_KEYBOARD;
+       if (!said && (btns || lx != 128 || rx != 128)) { said = 1;
+           printf("[cellPad] keyboard active on port 0\n");
+           fflush(stdout); } }
+@@ -1084,7 +1090,17 @@ static void pad_sdl3_read(SDL_Gamepad* gp, PadHostState* hs, int port)
+             raw |= touch << SDL_GAMEPAD_BUTTON_BACK | back << SDL_GAMEPAD_BUTTON_TOUCHPAD;
+         }
+     }
+-    if (port == 0) s_raw_sources = (long)raw;
++    if (port == 0) {
++        if (raw & ~(unsigned)s_raw_sources) {     /* a button went down: this controller is in use */
++            const SDL_GamepadType ty = SDL_GetGamepadType(gp);
++            s_last_dev = ty == SDL_GAMEPAD_TYPE_PS3 || ty == SDL_GAMEPAD_TYPE_PS4 ? PAD_DEV_PS4 :
++                         ty == SDL_GAMEPAD_TYPE_PS5 ? PAD_DEV_PS5 :
++                         ty == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || ty == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
++                         ty == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || ty == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ? PAD_DEV_NINTENDO :
++                         PAD_DEV_XBOX;            /* Xbox, and any other: the Xbox layout is the common one */
++        }
++        s_raw_sources = (long)raw;
++    }
+     const PadPadBinds* pb = __atomic_load_n(&s_pad_binds, __ATOMIC_ACQUIRE);
+     if (!pb) pb = &def;
+     u16 btns = 0;
+diff --git a/libs/video/port_overlay.h b/libs/video/port_overlay.h
+--- a/libs/video/port_overlay.h
++++ b/libs/video/port_overlay.h
+@@ -86,6 +86,9 @@ void pad_set_key_binds(const int vk[PORT_BIND_COUNT][PORT_BIND_KEYS]);
+ void pad_set_pad_binds(const int src[PORT_BIND_PAD_COUNT]);
+ /* Port 0's controller as pressed right now (bit n = source n), before any binding. */
+ unsigned pad_raw_sources(void);
++/* Re:Fine 0200: what was used last, for the buttons the port's screens show; -1 before anything. */
++enum { PAD_DEV_KEYBOARD, PAD_DEV_PS4, PAD_DEV_PS5, PAD_DEV_XBOX, PAD_DEV_NINTENDO };
++int pad_last_device(void);
+ 
+ /* Re:Fine 0172. One vibration of <ms> on port 0's controller (motors 0-65535), sent by the SDL thread, only
+  * while the window has the focus and g_port_rumble_off is 0. */

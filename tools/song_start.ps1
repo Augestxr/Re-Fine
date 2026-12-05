@@ -4,13 +4,14 @@
 # carga el escenario de prueba STGTST y se queda sin cancion).
 #
 # Uso:  powershell -ExecutionPolicy Bypass -File tools\song_start.ps1 [-Fps 30,120] [-Renderer vulkan,d3d12]
-#           [-SeedSave carpeta NPUB31241_SYSTEM00 (una copia)] [-Close 118]
+#           [-SeedSave carpeta NPUB31241_SYSTEM00 (una copia)] [-Close 118] [-Exe otro.exe (p. ej. build_multi\ReFine.exe)]
 param(
     [string]$Fps = '30,120',          # con powershell -File una lista llega como una cadena: se parte por comas
     [string]$Renderer = 'vulkan',
     [string]$SeedSave = '',
     [int]$Close = 118,
-    [string]$Env = ''              # mas variables, p. ej. "REFINE_REALTIME=1"
+    [string]$Env = '',             # mas variables, p. ej. "REFINE_REALTIME=1"
+    [string]$Exe = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -21,6 +22,7 @@ foreach ($r in $Renderer.Split(',')) { foreach ($f in $Fps.Split(',')) {
     if ($Env) { $e += ",$Env" }
     $a = @{ Tag = $tag; Close = $Close; Env = $e }
     if ($SeedSave) { $a.SeedSave = $SeedSave }
+    if ($Exe) { $a.Exe = $Exe }
     & (Join-Path $PSScriptRoot 'song_run.ps1') @a 6>&1 2>&1 | Out-Null
     $log = Join-Path $root "work\run\$tag.err.log"
     $dsc = @(Select-String -Path $log -Pattern "open '[^']*/pv_\d+[^']*\.dsc' -> fd").Count

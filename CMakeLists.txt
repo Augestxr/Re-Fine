@@ -234,18 +234,18 @@ elseif(PORT_ENABLE_SPU)
     endif()
 endif()
 
+# F's own work on its functions and addresses (frame rate, poses, judge, events, the 30 Hz ticks, the hold sound).
+set(REFINE_GAME_SOURCES src/rob_interp.cpp src/judge.cpp src/aet_time.cpp src/evt.cpp src/realtime.cpp src/hold_sound.cpp)
+
 add_executable(${PROJECT_NAME}
     src/main.cpp
-    src/rob_interp.cpp
-    src/judge.cpp
-    src/aet_time.cpp
-    src/evt.cpp
-    src/realtime.cpp
+    ${REFINE_GAME_SOURCES}
     src/stubs.cpp
     src/port_menu/port_menu.cpp
     src/mods.cpp
     src/port_menu/discord.cpp
     src/port_menu/extras.cpp
+    src/port_menu/sysui_skin.cpp
     src/crash_report.cpp
     src/port_menu/rml_d3d12.cpp
     src/port_menu/rml_vk.cpp
@@ -303,6 +303,27 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/src/port_menu/ui" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/ui"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${REFINE_RMLUI_DIR}/fonts" "$<TARGET_FILE_DIR:${PROJECT_NAME}>/ui/fonts")
+
+# The button icons of the save data list (src/port_menu/sysui_skin.cpp), for the device in use, from a pack the author
+# keeps in Buttons/ and that is not ours to publish: never in git (.gitignore) nor in the installer. Without it the
+# list draws its own key names.
+set(REFINE_BUTTON_ICONS "${CMAKE_CURRENT_SOURCE_DIR}/Buttons/Source")
+set(REFINE_BUTTON_ICON_FILES
+    P4Gamepad/Light/T_P4_Cross_Color_Light.png P4Gamepad/Light/T_P4_Circle_Color_Light.png P4Gamepad/Light/T_P4_Dpad_Y_Light.png
+    P5Gamepad/Light/T_P5_Cross_Color_Light.png P5Gamepad/Light/T_P5_Circle_Color_Light.png P5Gamepad/Light/T_P5_Dpad_Y_Light.png
+    XGamepad/Light/T_X_A_Color_Light.png XGamepad/Light/T_X_B_Color_Light.png XGamepad/Light/T_X_Dpad_Y_Light.png
+    SGamepad/Light/T_S_A_Light.png SGamepad/Light/T_S_B_Light.png SGamepad/Light/T_S_Dpad_Y_Light.png
+    Keyboard_Mouse/White/T_Enter_Key_White.png Keyboard_Mouse/White/T_BackSpace_Key_White.png
+    Keyboard_Mouse/White/T_Up_Key_White.png Keyboard_Mouse/White/T_Down_Key_White.png)
+if(EXISTS "${REFINE_BUTTON_ICONS}/P4Gamepad/Light/T_P4_Cross_Color_Light.png")
+    set(_icons "")
+    foreach(f ${REFINE_BUTTON_ICON_FILES})
+        list(APPEND _icons "${REFINE_BUTTON_ICONS}/${f}")
+    endforeach()
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${PROJECT_NAME}>/ui/icons"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_icons} "$<TARGET_FILE_DIR:${PROJECT_NAME}>/ui/icons")
+endif()
 
 if(REFINE_VULKAN)   # N1 V2a: the Vulkan backend compiles the guest's programs to SPIR-V with it
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD

@@ -1,0 +1,80 @@
+<rml>
+<head>
+    <title>Re:Fine system screens</title>
+    <link type="text/rcss" href="sysui.rcss"/>
+</head>
+<!-- "AQUA DECK" (docs/diseno_sysui.md): the system's save data list and dialogs, drawn by the port.
+     src/port_menu/sysui_skin.cpp moves everything and fills the panes of glass (gen:glass pictures made in code).
+     The button icons (ui:...) are copied next to the game from the user's own folder when there; otherwise the
+     .kg glyphs show. -->
+<body id="sy">
+    <div id="sy_veil"/>
+    <div id="sy_shine"/>
+    <div id="sy_bokeh"/>
+    <div id="sy_bubbles"/>
+    <div id="sy_ground"/>
+
+    <div id="sy_head">
+        <div id="sy_title">Load Save</div>
+        <div id="sy_titleline"/>
+    </div>
+    <div id="sy_clockbox">
+        <div id="sy_clock">00:00</div>
+        <div id="sy_date">MON 1 JAN</div>
+    </div>
+    <div id="sy_count"><span id="sy_count_n">01</span><span id="sy_count_of"> / 01</span></div>
+
+    <div id="sy_wheel"/>
+
+    <div id="sy_hero">
+        <div id="sy_hero_card">
+            <img id="sy_hero_frame" class="glass" src=""/>
+            <img id="sy_hero_img" src=""/>
+            <div id="sy_hero_plus"><div class="pb h"/><div class="pb v"/></div>
+            <div id="sy_hero_shine"/>
+            <div id="sy_info">
+                <div id="sy_info_title">-</div>
+                <div id="sy_info_sub">-</div>
+                <div id="sy_info_chips"><span class="chip" id="sy_chip_date">-</span><span class="chip" id="sy_chip_size">-</span></div>
+                <div id="sy_info_detail">-</div>
+            </div>
+            <div id="sy_rule"/>
+            <div id="sy_stats">
+                <div class="stat" id="st0"><div class="sl" id="st0_l">-</div><div class="sv" id="st0_v">-</div><div class="ss" id="st0_s"/></div>
+                <div class="stat" id="st1"><div class="sl" id="st1_l">-</div><div class="sv" id="st1_v">-</div><div class="ss" id="st1_s"/></div>
+                <div class="stat" id="st2"><div class="sl" id="st2_l">-</div><div class="sv" id="st2_v">-</div><div class="ss" id="st2_s"/></div>
+                <div class="stat" id="st3"><div class="sl" id="st3_l">-</div><div class="sv small" id="st3_v">-</div><div class="ss" id="st3_s"/></div>
+            </div>
+        </div>
+    </div>
+
+    <div id="sy_empty">
+        <div id="sy_empty_text">There is no saved data.</div>
+    </div>
+
+    <div id="sy_foot">
+        <img id="sy_foot_glass" src=""/>
+        <div id="sy_hints">
+            <div class="hint" id="sy_h_move"><img class="ki" id="ki_m1" src=""/><img class="ki" id="ki_m2" src=""/><span class="kt" id="kt_m">Up/Down</span><span class="hl">Select</span></div>
+            <div class="hint" id="sy_h_ok"><img class="ki" id="ki_ok" src=""/><span class="kt" id="kt_ok">X</span><span class="hl" id="sy_h_ok_t">Enter</span></div>
+            <div class="hint" id="sy_h_back"><img class="ki" id="ki_bk" src=""/><span class="kt" id="kt_bk">O</span><span class="hl" id="sy_h_back_t">Back</span></div>
+        </div>
+    </div>
+
+    <div id="sy_msg">
+        <div id="sy_msg_glow"/>
+        <div id="sy_msg_card">
+            <img id="sy_msg_glass" src=""/>
+            <div id="sy_msg_edge"/>
+            <div id="sy_msg_head">-</div>
+            <div id="sy_msg_text">-</div>
+            <div class="bar" id="sy_bar0"><div class="bar_t" id="sy_bar0_t"/><div class="track"><div class="fill" id="sy_bar0_f"/></div></div>
+            <div class="bar" id="sy_bar1"><div class="bar_t" id="sy_bar1_t"/><div class="track"><div class="fill" id="sy_bar1_f"/></div></div>
+            <div id="sy_msg_btns">
+                <div class="mbtn" id="sy_btn_yes"><img class="bpane" id="sy_btn_yes_p" src=""/><div class="mbin"><img class="ki" id="ki_yes" src=""/><span class="kt" id="kt_yes">X</span><span class="bt" id="sy_btn_yes_t">Yes</span></div></div>
+                <div class="mbtn" id="sy_btn_no"><img class="bpane" id="sy_btn_no_p" src=""/><div class="mbin"><img class="ki" id="ki_no" src=""/><span class="kt" id="kt_no">O</span><span class="bt">No</span></div></div>
+            </div>
+        </div>
+    </div>
+</body>
+</rml>

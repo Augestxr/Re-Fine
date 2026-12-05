@@ -52,8 +52,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $exe = if ($Exe) { (Resolve-Path $Exe).Path } else { Join-Path $root 'build\ReFine.exe' }
-$elf = Join-Path $root 'game\EBOOT.elf'
 $vfs = Join-Path $root 'work\vfs'
+$elf = Join-Path $root 'game\EBOOT.elf'
+$flash = Join-Path $root 'work\vfs\flash'
 $logDir = Join-Path $root 'work\run'
 $profiles = Join-Path $root 'work\profiles'
 $data = Join-Path $profiles $Profile
@@ -96,7 +97,7 @@ $vars = @{
     PS3_VFS_ROOT       = "$vfs\bdvd"
     PS3_HDD0_ROOT      = "$data\hdd0"
     PS3_HDD1_ROOT      = "$data\hdd1"
-    PS3_DEV_FLASH      = "$vfs\flash"
+    PS3_DEV_FLASH      = $flash
     PS3_HLE_UNRESOLVED = 'fail'
     PS3_TITLE          = 'Re:Fine'
 }

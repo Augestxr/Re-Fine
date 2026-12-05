@@ -90,30 +90,72 @@ int g_const_on = 1;
  * the song clock (0x12CBE48) passes 0.05 s the singers are where they are at 30 (-0.38 1.70 0.65, frame 174,
  * run rk3); with it on the ticks the whole song too (rk2), but then the notes would go at 30 Hz.
  * So: on the ticks from when the task appears, or its clock goes back (a retry), until the clock moves past
- * 0.05 s. A clock still showing the last song does not count as moving. REFINE_PV_LOAD_TICK=0 turns it off. */
+ * 0.05 s. A clock still showing the last song does not count as moving. REFINE_PV_LOAD_TICK=0 turns it off.
+ *
+ * And once the song is over (2026-11-23, the author's videos: on the results screen the singers stood in the default pose
+ * at the same spot, one inside the other). The song task lives on into the results screen and puts the singers there
+ * itself: it resets them, and a few frames later gives them their winning motion (341 frames). The reset is carried
+ * out by 11TaskRobBase, one of the character tasks the game runs on the ticks, and it sets the idle loop (91 frames).
+ * At 30 fps that came in the frame of the reset and the winning motion after it; over 30 the reset fell between ticks,
+ * the winning motion came first and the next tick put the idle loop over it (REFINE_ROB_TRACE=r..., runs rx240 and
+ * rw30, Rin-chan Now! at 240 and 30). So the song task keeps the ticks as well once the song is over, which is
+ * when the task itself stops moving the song clock: it is what moves it (with it on the ticks for a whole song the
+ * clock moved on the ticks only, run rk2), so a call of it that leaves the clock where it was, with the game running
+ * (speed above 0, so not the pause), is the end. Measured around its own calls only, so the frames it is held from
+ * prove nothing, and a call that moves the clock again (a retry) gives it back every frame. The first try waited for
+ * the clock to stand still for 3 ticks: The World is Mine (PV 633) goes to its results 3 frames after the clock stops
+ * and its singer was left in the idle loop at 240 fps (the author saw it in the census run cs633_240, 2026-11-23).
+ * REFINE_PV_END_TICK=0 turns this part off. */
 const uint32_t PV_GAME_VT = 0xBB3B98;
 const uint32_t SONG_CLOCK = 0x12CBE48;
-int      g_pv_load_on = 1;
+const uint32_t GAME_STEPS = 0xC22E70 + 0x1C;   /* whole 30 Hz steps this frame; the character tasks run on them */
+int      g_pv_load_on = 1, g_pv_end_on = 1;
 uint32_t g_pv_code;                            /* its Ctrl */
 uint32_t g_frame_no, g_pv_seen;                /* frames (realtime_frame) and the last one the task ran in */
 float    g_pv_last;
-int      g_pv_loading;
+int      g_pv_loading, g_pv_end;               /* loading; over: its last call with the game running left the clock */
 
 int g_active;                                  /* real time on and over 30 fps, this frame */
 std::unordered_map<uint32_t, ppu_fn> g_orig;   /* Ctrl code address -> the lifted function */
 struct { uint32_t run, skipped; } g_st;
 
 uint32_t rd(uint32_t a) { return _byteswap_ulong(*(const uint32_t*)(vm_base + a)); }
+}  // namespace
+extern "C" void rob_interp_step_now(ppu_context* ctx);   /* src/rob_interp.cpp */
+namespace {
 
-int pv_loading(void)                           /* once per call of the song task's Ctrl, at any frame rate */
+int pv_on_ticks(void)                          /* once per call of the song task's Ctrl, at any frame rate */
 {
-    const uint32_t w = rd(SONG_CLOCK);
-    float song; memcpy(&song, &w, 4);
+    const uint32_t w = rd(SONG_CLOCK), v = rd(SPEED);
+    float song, speed; memcpy(&song, &w, 4); memcpy(&speed, &v, 4);
     if (g_pv_seen + 1 < g_frame_no || song < g_pv_last - 0.001f) g_pv_loading = 1;   /* a new task, a retry */
     else if (g_pv_loading && song > 0.05f && song > g_pv_last) g_pv_loading = 0;
+    if (g_pv_seen + 1 < g_frame_no) g_pv_end = 0;                                       /* a new task */
     g_pv_seen = g_frame_no;
     g_pv_last = song;
-    return g_pv_loading;
+    (void)speed;
+    return (g_pv_load_on && g_pv_loading) || (g_pv_end_on && !g_pv_loading && g_pv_end);
+}
+
+/* The song task's Ctrl, run: did it move the song clock? */
+void pv_run(ppu_context* ctx, ppu_fn fn)
+{
+    const uint32_t before = rd(SONG_CLOCK), v = rd(SPEED);
+    float speed; memcpy(&speed, &v, 4);
+    fn(ctx);
+    const int was = g_pv_end;
+    if (speed > 0.0f && !g_pv_loading) g_pv_end = rd(SONG_CLOCK) == before;
+    /* The call that ends the song may also be the one that resets the singers (The World is Mine at 240, run
+     * fx633c: the reset in that call, on a frame with no step, and the idle loop put over the winning motion a second
+     * later; fx633e, reset a few calls on, on a step: right). At 30 fps the character tasks see the reset in its own
+     * frame, so here they take a step now. */
+    if (!was && g_pv_end && g_active && rd(GAME_STEPS) == 0) rob_interp_step_now(ctx);
+    static int log = -1;
+    if (log < 0) { const char* e = getenv("REFINE_PV_LOG"); log = e && *e == '1'; }   /* diagnostic, off by default */
+    if (log && was != g_pv_end) {
+        const uint32_t w = rd(SONG_CLOCK); float song; memcpy(&song, &w, 4);
+        fprintf(stderr, "[pv] frame %u song %.4f: %s%c", g_frame_no, song, g_pv_end ? "over, on the steps" : "playing, every frame", 10);
+    }
 }
 
 void hook_tick_ctrl(ppu_context* ctx)
@@ -123,17 +165,22 @@ void hook_tick_ctrl(ppu_context* ctx)
     const auto it = g_orig.find(code);
     if (it == g_orig.end()) { fprintf(stderr, "[realtime] no original for Ctrl 0x%X%c", code, 10); ctx->gpr[3] = 0; return; }
     uint32_t keep; memcpy(&keep, vm_base + SPEED, 4);
-    if (code == g_pv_code && !pv_loading()) { it->second(ctx); return; }   /* the song playing: every frame */
-    if (!g_active) { it->second(ctx); return; }                  /* 30 fps: as it is */
-    if (g_fps_not_tick) { g_st.skipped++; ctx->gpr[3] = 0; return; }   /* 0: the task goes on */
+    const bool pv = code == g_pv_code;
+    auto run = [&]() { if (pv) pv_run(ctx, it->second); else it->second(ctx); };
+    if (pv && !pv_on_ticks()) { run(); return; }                 /* the song playing: every frame */
+    if (!g_active) { run(); return; }                            /* 30 fps: as it is */
+    /* The song task goes with the character tasks: on the frames the game steps them (GAME_STEPS), which are
+     * the port's ticks give or take a frame (both logged against each other at 240 fps, run rz240: 1 in 6 off). */
+    const int not_tick = pv ? rd(GAME_STEPS) == 0 : g_fps_not_tick;
+    if (not_tick) { g_st.skipped++; ctx->gpr[3] = 0; return; }   /* 0: the task goes on */
     /* The game stopped (speed 0): the pause menu, a song loading. Until 2026-11-21 these tasks then ran every frame:
      * the pause menu (16TaskPauseManager), whose object counts frames (+0x44, +0x48, +0x4C in REFINE_EVT_SCAN), went
      * on at the frame rate while its 2D waited for the ticks (g_fps_aet_hold). Now it keeps the ticks too, with the
      * game's own speed (0), and the pad is held between ticks meanwhile (src/main.cpp, stopped_not_tick). */
-    if (keep == 0) { it->second(ctx); g_st.run++; return; }
+    if (keep == 0) { run(); g_st.run++; return; }
     const uint32_t one = _byteswap_ulong(0x3F800000u);
     memcpy(vm_base + SPEED, &one, 4);
-    it->second(ctx);
+    run();
     memcpy(vm_base + SPEED, &keep, 4);
     g_st.run++;
 }
@@ -154,6 +201,29 @@ uint32_t add_tick(uint32_t vt, const char* name)
 }  // namespace
 
 /* After the lifted table is registered (src/main.cpp), with the known EBOOT. */
+/* ---- The song's progress bar (2026-11-23, the author: its flash on reaching a new zone went by in a blink at 240 fps) ---
+ * 0x663640 updates the bar once a frame: it calls 0x663068 and adds 2 to a counter (+0x2BC, 60ths). 0x663068 counts
+ * by the call: on reaching a zone (STANDARD, GREAT, EXCELLENT, PERFECT) it sets a timer (+0x338) to 40 and takes 2
+ * off it a call, and the flash's strength comes from that timer; the bar's drawn value (+0x328) goes 0.2 a call
+ * towards the score, once the counter is 10 past the last change. At 30 fps that is a call a step: the flash lasts
+ * 20 steps (0.67 s) and the bar fills a percent in 5 (REFINE_HUD_TRACE, run hg30: 79.2 ... 80.0 in 167 ms). At 240
+ * it was a call a frame: the fill took 46 ms (hg240) and the flash 83 ms. So the update runs on the frames the game
+ * steps (GAME_STEPS), as at 30 fps; with the game stopped (speed 0) on the port's ticks. Found by the AET frame
+ * setter's callers (0x130A4 <- 0x4CB40 <- 0x662BD0 <- 0x663068). A direct call: config/func_hooks.json.
+ * REFINE_HUD_BAR_TICK=0 turns it off. */
+int g_bar_tick = -1;
+
+void func_00663640(ppu_context* ctx)
+{
+    if (g_bar_tick < 0) { const char* e = getenv("REFINE_HUD_BAR_TICK"); g_bar_tick = !(e && *e == '0'); }
+    if (g_bar_tick && g_active) {
+        const uint32_t v = rd(SPEED);
+        float speed; memcpy(&speed, &v, 4);
+        if (speed > 0.0f ? rd(GAME_STEPS) == 0 : g_fps_not_tick) return;
+    }
+    func_00663640__lifted(ctx);
+}
+
 extern "C" void realtime_init(void)
 {
     /* REFINE_RT_TICK=<vtable hex>,... (or +) adds to the table above; "none" empties it; "only:<list>" replaces it
@@ -165,7 +235,9 @@ extern "C" void realtime_init(void)
     if (!only && !(e && !strcmp(e, "none")))
         for (const TickTask& t : kTick) if (t.vt) add_tick(t.vt, t.name);
     { const char* c = getenv("REFINE_PV_LOAD_TICK"); g_pv_load_on = !(c && *c == '0'); }
-    if (g_pv_load_on && !(e && !strcmp(e, "none"))) g_pv_code = add_tick(PV_GAME_VT, "7EEDBE2110TaskPvGame, while its song loads");
+    { const char* c = getenv("REFINE_PV_END_TICK"); g_pv_end_on = !(c && *c == '0'); }
+    if ((g_pv_load_on || g_pv_end_on) && !(e && !strcmp(e, "none")))
+        g_pv_code = add_tick(PV_GAME_VT, "7EEDBE2110TaskPvGame, while its song loads and once it is over");
     if (e && strcmp(e, "none"))
         for (const char* p = e; *p; ) {
             char* end = nullptr;
@@ -196,3 +268,4 @@ extern "C" void realtime_frame(int active, float speed)
         memcpy(vm_base + c.addr, &w, 4);
     }
 }
+

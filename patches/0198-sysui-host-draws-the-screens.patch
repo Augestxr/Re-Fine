@@ -1,0 +1,130 @@
+diff --git a/libs/system/sysui.c b/libs/system/sysui.c
+--- a/libs/system/sysui.c
++++ b/libs/system/sysui.c
+@@ -95,6 +95,9 @@ static void widen(const char* s, wchar_t* out, int n)
+ 
+ static void changed(void) { InterlockedIncrement(&s_gen); }
+ 
++volatile long g_sysui_host;
++void (*g_sysui_host_show)(void);
++
+ /* --- screen lifetime (lock held) ------------------------------------------ */
+ 
+ static void screen_show(int kind)
+@@ -108,11 +111,13 @@ static void screen_show(int kind)
+     changed();
+     InterlockedExchange(&g_sysui_visible, 1);
+     InterlockedExchange(&g_sysui_gate, 1);
++    if (g_sysui_host && g_sysui_host_show) g_sysui_host_show();
+ }
+ 
+ static void screen_hide(void)
+ {
+     s_sc.kind = KIND_NONE;
++    changed();
+     s_swallow = s_held;
+     InterlockedExchange(&g_sysui_visible, 0);
+     InterlockedExchange(&g_sysui_gate, s_swallow ? 1 : 0);
+@@ -608,6 +613,40 @@ static void draw_list(void)
+     legend_item(0, L"Back", legend_item(1, L"Enter", S(48), S(657)) + S(40), S(657));
+ }
+ 
++static void narrow8(const wchar_t* w, char* out, int n)
++{
++    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL)) out[0] = 0;
++    out[n - 1] = 0;
++}
++
++int sysui_view(SysuiView* v, long have_gen)
++{
++    const long gen = s_gen;
++    if (gen == have_gen) return 0;
++    AcquireSRWLockShared(&s_lock);
++    memset(v, 0, sizeof *v);
++    v->gen = s_gen;
++    if (s_sc.kind == KIND_LIST && s_sc.list) {
++        const SysuiList* l = s_sc.list;
++        v->kind = SYSUI_VIEW_LIST;
++        narrow8(s_sc.header, v->header, (int)sizeof v->header);
++        v->rows = s_sc.rows; v->cursor = s_sc.cursor; v->count = l->count;
++        v->has_new = l->has_new; v->new_at_tail = l->new_at_tail;
++        snprintf(v->new_title, sizeof v->new_title, "%s", l->new_title ? l->new_title : "New Saved Data");
++        for (int i = 0; i < l->count && i < SYSUI_VIEW_ROWS; i++) v->items[i] = l->items[i];
++    } else if (s_sc.kind == KIND_MSG) {
++        v->kind = SYSUI_VIEW_MSG;
++        v->type = s_sc.type;
++        narrow8(s_sc.text, v->text, (int)sizeof v->text);
++        for (int i = 0; i < 2; i++) {
++            v->bar_percent[i] = s_sc.bar_percent[i];
++            narrow8(s_sc.bar_text[i], v->bar_text[i], (int)sizeof v->bar_text[i]);
++        }
++    }
++    ReleaseSRWLockShared(&s_lock);
++    return 1;
++}
++
+ /* Alpha from brightness: GDI wrote none. */
+ static void finish_alpha(void)
+ {
+@@ -650,6 +689,11 @@ int sysui_draw(unsigned w, unsigned h, const void** pixels)
+     AcquireSRWLockExclusive(&s_lock);
+     s_drawn_gen = gen;
+     memset(s_px, 0, (size_t)w * h * 4);
++    if (g_sysui_host) {                 /* the host draws: a clear frame */
++        ReleaseSRWLockExclusive(&s_lock);
++        *pixels = s_px;
++        return 1;
++    }
+     if (s_sc.kind == KIND_MSG) draw_msg();
+     else if (s_sc.kind == KIND_LIST) draw_list();
+     ReleaseSRWLockExclusive(&s_lock);
+@@ -661,7 +705,10 @@ int sysui_draw(unsigned w, unsigned h, const void** pixels)
+ 
+ #else  /* !_WIN32: no screens; blocking calls answer as cancelled */
+ #include "sysui.h"
+-volatile long g_sysui_gate, g_sysui_visible;
++#include <string.h>
++volatile long g_sysui_gate, g_sysui_visible, g_sysui_host;
++void (*g_sysui_host_show)(void);
++int  sysui_view(SysuiView* v, long g) { (void)g; memset(v, 0, sizeof *v); return 0; }
+ int  sysui_save_list(const SysuiList* l) { (void)l; return SYSUI_SEL_BACK; }
+ int  sysui_msg(uint32_t t, const char* s) { (void)t; (void)s; return -1; }
+ int  sysui_msg_open(uint32_t t, const char* s, sysui_done_fn d, void* c) { (void)t; (void)s; (void)d; (void)c; return 1; }
+diff --git a/libs/system/sysui.h b/libs/system/sysui.h
+--- a/libs/system/sysui.h
++++ b/libs/system/sysui.h
+@@ -72,6 +72,34 @@ int sysui_pad_gate(unsigned port, uint16_t mask, uint8_t lx, uint8_t ly);
+ extern volatile long g_sysui_visible;
+ int sysui_draw(unsigned w, unsigned h, const void** pixels);
+ 
++/* --- a host that draws the screens itself (Re:Fine's menu, 2026-11-23) ---
++ * With g_sysui_host set, sysui_draw hands the backend a clear frame and the
++ * host reads what is open with sysui_view, on its own thread, every frame; the
++ * pad and the answers stay here. g_sysui_host_show (may be NULL) is called
++ * when a screen opens, with the lock held: it must only set a flag. */
++#define SYSUI_VIEW_NONE 0
++#define SYSUI_VIEW_LIST 1
++#define SYSUI_VIEW_MSG  2
++#define SYSUI_VIEW_ROWS 32
++typedef struct SysuiView {
++    int           kind;
++    long          gen;                      /* changes with anything shown */
++    /* SYSUI_VIEW_LIST */
++    char          header[192];
++    int           rows, cursor, count, has_new, new_at_tail;
++    char          new_title[128];
++    SysuiListItem items[SYSUI_VIEW_ROWS];   /* the first SYSUI_VIEW_ROWS saves */
++    /* SYSUI_VIEW_MSG */
++    uint32_t      type;
++    char          text[SYSUI_MSG_MAX * 3 + 1];
++    int           bar_percent[2];
++    char          bar_text[2][768];
++} SysuiView;
++extern volatile long g_sysui_host;
++extern void (*g_sysui_host_show)(void);
++/* 1: *out holds the screen of generation out->gen; 0: still have_gen, nothing copied. */
++int sysui_view(SysuiView* out, long have_gen);
++
+ #ifdef __cplusplus
+ }
+ #endif

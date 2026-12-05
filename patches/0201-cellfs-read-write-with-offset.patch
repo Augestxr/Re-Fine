@@ -1,0 +1,51 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -583,6 +583,38 @@ static void cellFsWrite(ppu_context* ctx)
+     ctx->gpr[3] = CELL_OK;
+ }
+ 
++/* cellFsReadWithOffset(fd, u64 offset, buf, u64 size, u64* nread) and cellFsWriteWithOffset(fd, u64 offset, buf,
++ * u64 size, u64* nwrite): a read or write at an offset that leaves the file position where it was (lv2's pread and
++ * pwrite; RPCS3 serves them with sys_fs_fcntl 0x8000000A/0x8000000B, which do not move it either). Project DIVA F 2nd's
++ * thrSave writes the files in its net folder with the second one (run f2nd_r02: "UNRESOLVED NID 0x8CB722D5"). The position is
++ * put back under g_fd_lock, so two of these on one descriptor do not interleave their seeks. */
++static void fs_rw_at(ppu_context* ctx, int write)
++{
++    int fd          = (int)(uint32_t)ctx->gpr[3];
++    uint64_t off    = ctx->gpr[4];
++    uint32_t buf    = (uint32_t)ctx->gpr[5];
++    uint64_t nbytes = ctx->gpr[6];
++    uint32_t n_ptr  = (uint32_t)ctx->gpr[7];
++    FILE* f = fd_file(fd);
++    if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
++    if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
++    fs_prefault(buf, nbytes);
++    size_t n;
++    {
++        std::lock_guard<std::mutex> hold(g_fd_lock);
++        const int64_t keep = FS_TELL64(f);
++        FS_SEEK64(f, (int64_t)off, SEEK_SET);
++        n = write ? fwrite(vm_base + buf, 1, (size_t)nbytes, f) : fread(vm_base + buf, 1, (size_t)nbytes, f);
++        FS_SEEK64(f, keep, SEEK_SET);   /* also the flush a switch between reading and writing needs */
++    }
++    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] %s fd=%d at %llu: %llu -> %zu\n", write ? "write_at" : "read_at",
++                                     fd, (unsigned long long)off, (unsigned long long)nbytes, n);
++    if (n_ptr) vm_write64(n_ptr, n);
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsReadWithOffset(ppu_context* ctx)  { fs_rw_at(ctx, 0); }
++static void cellFsWriteWithOffset(ppu_context* ctx) { fs_rw_at(ctx, 1); }
++
+ /* cellFsFGetBlockSize(int fd, u64* sector_size, u64* block_size)
+  * cellFsGetBlockSize(const char* path, u64* sector_size, u64* block_size)
+  *
+@@ -991,6 +1023,8 @@ extern "C" void ppu_fs_register(void)
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsRead"),     "cellFsRead",     cellFsRead);
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsWrite"),    "cellFsWrite",    cellFsWrite);
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsLseek"),    "cellFsLseek",    cellFsLseek);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsReadWithOffset"),  "cellFsReadWithOffset",  cellFsReadWithOffset);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsWriteWithOffset"), "cellFsWriteWithOffset", cellFsWriteWithOffset);
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsFGetBlockSize"), "cellFsFGetBlockSize", cellFsFGetBlockSize);
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsGetBlockSize"),  "cellFsGetBlockSize",  cellFsGetBlockSize);
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsStat"),     "cellFsStat",     cellFsStat);

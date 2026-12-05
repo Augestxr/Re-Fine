@@ -1,0 +1,37 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -195,8 +195,16 @@ static HRESULT sc_compile(const void* src, SIZE_T len, const char* name, const v
+  * stopped at t3. Per-draw work follows a mask of units, never 16 steps. */
+ #define RSX_FP_TEX_UNITS 16
+ 
+-/* Re:Fine 0151: the height of the surfaces F draws its screen in. */
+-#define RS_SCENE_H 1152
++/* Re:Fine 0151: the height of the surfaces the game draws its screen in, which render_height scales from: F draws
++ * at 2048x1152 (the default), F 2nd at 1920x1080 (run f2nd_rtlog, REFINE_VK_RTLOG=1). REFINE_SCENE_H sets it (360-2160);
++ * ReFine-F2nd.exe sets 1080. With F's 1152 F 2nd got 1.25 at 1440, not 1.33. */
++static u32 rs_scene_h(void)
++{
++    static u32 h;
++    if (!h) { const char* e = getenv("REFINE_SCENE_H"); const u32 v = e ? (u32)atoi(e) : 0; h = v >= 360 && v <= 2160 ? v : 1152; }
++    return h;
++}
++#define RS_SCENE_H rs_scene_h()
+ 
+ /* One texture unit as bound by the guest. */
+ typedef struct {
+diff --git a/libs/video/rsx_vk_win.c b/libs/video/rsx_vk_win.c
+--- a/libs/video/rsx_vk_win.c
++++ b/libs/video/rsx_vk_win.c
+@@ -852,6 +852,11 @@ static VkSurf* vk_rt_get(VkCommandBuffer c, u32 off, u32 w, u32 h, u32 fmt, floa
+     memset(s, 0, sizeof *s);
+     s->off = off; s->w = w; s->h = h; s->fmt = fmt;
+     if (vk_image(s, vk_rs_dim(w, rs), vk_rs_dim(h, rs), vf, 0)) { s->off = 0xFFFFFFFFu; return NULL; }
++    {   /* REFINE_VK_RTLOG=1, diagnostic: every new render target, its PS3 size and the size it got here. */
++        static int log = -1;
++        if (log < 0) log = getenv("REFINE_VK_RTLOG") != NULL;
++        if (log) fprintf(stderr, "[vk-rt] off=%08X %ux%u fmt=%u -> %ux%u%c", off, w, h, fmt, vk_rs_dim(w, rs), vk_rs_dim(h, rs), 10);
++    }
+     vk_to_general(c, s);
+     s->use = ++clock;
+     return s;

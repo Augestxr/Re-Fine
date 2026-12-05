@@ -45,6 +45,8 @@
 
 #include <dwmapi.h>    /* DWM_TIMING_INFO: REFINE_PACE (the function is loaded, not linked) */
 #include <algorithm>   /* std::sort: PS3_FRAMESTATS percentiles */
+#include <set>         /* REFINE_SWITCH_HANDLES=3 (switch_handle_trace) */
+#include <string>      /* REFINE_SWITCH_HANDLES (switch_handle_kinds) */
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +62,8 @@
  * around is a Windows problem. */
 #include <timeapi.h>
 #include <tlhelp32.h>
+#include <process.h>    /* _beginthreadex: the game's main thread (guest_main) */
+#include <psapi.h>      /* GetProcessMemoryInfo: REFINE_MEM_CENSUS (mem_census) */
 #include "src/port_menu/port_menu.h"   /* 6b+6c */
 #endif
 
@@ -840,7 +844,10 @@ static DWORD WINAPI mem_bp(LPVOID arg)
  * (positive: early), to measure the judgment against time. With <step> and <period> it
  * adds <step> ms per note and starts over every <period> notes, sweeping. Everything comes from guest memory, no file of the game
  * is read: 0x12CE588 is the judgment object of this EBOOT (STATUS 5c.3), +0x14 the list
- * head, and a note has +4 next, +0xC type, +0x10 seconds left and +0x118 its result. */
+ * head, and a note has +4 next, +0xC type, +0x10 seconds left and +0x118 its result.
+ * Hold notes (types 8-11) come as two notes of the same type, the start and the end (2026-11-23: a bot that tapped
+ * both broke every hold, the author saw them all missed): the start presses the button and keeps it down, the end lets
+ * it go on its time. Only PAD_BOT; REAL_BOT still taps. */
 extern "C" volatile char g_pad_bot_keys[12];
 #define BOT_JUDGE      0x012CE588u
 #define BOT_FRAME_S    0.03337
@@ -873,16 +880,21 @@ static BOOL CALLBACK shots_find(HWND h, LPARAM out)
     return TRUE;
 }
 
+/* SHOTS_FULL=1: the shots at the window's own size (the port menu's details), not 480x270. Diagnostic, off by default. */
 static int shots_take(const char* path)
 {
-    enum { W = 480, H = 270 };
+    static int full = -1;
+    if (full < 0) full = getenv("SHOTS_FULL") != NULL;
     static HWND win; static HDC dc_big, dc_small; static HBITMAP bmp_big, bmp_small; static void* bits;
-    static int big_w, big_h;
+    static int big_w, big_h, W, H;
     if (!win) EnumWindows(shots_find, (LPARAM)&win);
     if (!win) return 0;
     RECT r; GetClientRect(win, &r);
     if (r.right <= 0 || r.bottom <= 0) return 0;
     HDC screen = GetDC(NULL);
+    const int want_w = full ? (int)(r.right & ~3) : 480, want_h = full ? (int)r.bottom : 270;
+    if (dc_small && (want_w != W || want_h != H)) { DeleteObject(bmp_small); DeleteDC(dc_small); dc_small = NULL; }
+    W = want_w; H = want_h;
     if (!dc_small) {
         BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = W;
         bi.bmiHeader.biHeight = H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24;
@@ -915,6 +927,7 @@ static int shots_take(const char* path)
 }
 
 extern "C" void rsx_d3d12_dump_arm(void);    /* patches/0156 */
+extern "C" volatile long g_sysui_visible;   /* libs/system/sysui.h: a system screen of the port is open */
 
 static DWORD WINAPI shots(LPVOID arg)
 {
@@ -932,12 +945,28 @@ static DWORD WINAPI shots(LPVOID arg)
         if (rel) e++;
         /* f<hex>@<value> instead of <at>: wait until the guest f32 at <hex> reaches <value>
          * (the song clock 0x12CBE48, seconds of song: a PV compared at the same song time). */
+        /* v<period> instead of <at>: press <keys> every <period> seconds until a system screen of the port is open
+         * (g_sysui_visible: the save list, a dialog), then go on from there without another press. For routes that
+         * must not hang on how long the boot takes (the cube explosion, docs/historial/plan_6h.md 6.14). */
+        const int until_ui = *e == 'v';
         const int got = *e == 'f'
             ? sscanf(e, "f%x@%lf:%11[^:]:%d:%lf:%31[^;]%n", &watch, &at, keys, &n, &ms, name, &used) - 1
+            : until_ui ? sscanf(e, "v%lf:%11[^:]:%d:%lf:%31[^;]%n", &at, keys, &n, &ms, name, &used)
             : sscanf(e, "%lf:%11[^:]:%d:%lf:%31[^;]%n", &at, keys, &n, &ms, name, &used);
         if (got != 5) { fprintf(stderr, "[SHOTS] bad step at '%s'\n", e); return 1; }
         e += used; while (*e == ';') e++;
-        if (watch) {
+        if (until_ui) {
+            int presses = 0;
+            while (!g_sysui_visible) {
+                memcpy((void*)g_pad_bot_keys, keys, sizeof keys);
+                Sleep(120);
+                g_pad_bot_keys[0] = 0;
+                presses++;
+                for (int w = 0; w < (int)(at * 1000.0) - 120 && !g_sysui_visible; w += 10) Sleep(10);
+            }
+            fprintf(stderr, "[SHOTS] %s: system screen open after %d presses at %.3f s\n", name, presses, qpc_seconds() - boot);
+            keys[0] = '.'; keys[1] = 0;
+        } else if (watch) {
             while (guest_read_f32(watch) < (float)at) Sleep(1);
             fprintf(stderr, "[SHOTS] %s: f32 at 0x%X reached %.3f at %.3f s\n", name, watch, at, qpc_seconds() - boot);
         } else {
@@ -1091,24 +1120,25 @@ static DWORD WINAPI pad_bot(LPVOID arg)
     int flick = 0, serial = 0;
     uint32_t counts[12] = {0};
     double release_at = 0;
+    char tap[12] = "", held[12] = "", shown[12] = "";   /* PAD_BOT: tapped keys (until release_at), hold keys */
     for (;;) {
         LARGE_INTEGER due; due.QuadPart = -5000;   /* 500 us */
         SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
         WaitForSingleObject(timer, 10);
         const double now = qpc_seconds();
         if (release_at && now >= release_at) {
-            if (g_bot_real) real_send((const char*)g_pad_bot_keys, true);
-            g_pad_bot_keys[0] = 0; release_at = 0;
+            if (g_bot_real) { real_send((const char*)g_pad_bot_keys, true); g_pad_bot_keys[0] = 0; }
+            tap[0] = 0; release_at = 0;
         }
         char keys[12] = ""; size_t nk = 0;
+        const uint32_t o_next = 4, o_type = 0xC, o_left = 0x10;
         uint32_t p = guest_read32(BOT_JUDGE + 0x14);
         int active[8] = {0};
-        for (int hops = 0; p && hops < 16; hops++, p = guest_read32(p + 4)) {
+        for (int hops = 0; p && hops < 16; hops++, p = guest_read32(p + o_next)) {
             int slot = -1;
             for (int i = 0; i < 8; i++) if (seen[i].node == p) slot = i;
-            const float r = guest_read_f32(p + 0x10);
-            const uint32_t type = guest_read32(p + 0xC);
-            const uint32_t res = guest_read32(p + 0x118);
+            const float r = guest_read_f32(p + o_left);
+            const uint32_t type = guest_read32(p + o_type);
             if (slot < 0) {
                 for (int i = 0; i < 8 && slot < 0; i++) if (!seen[i].node) slot = i;
                 if (slot < 0) continue;
@@ -1123,7 +1153,16 @@ static DWORD WINAPI pad_bot(LPVOID arg)
             active[slot] = 1;
             seen[slot].r_last = r;
             seen[slot].type = type + 1;
-            (void)res;
+            if (!seen[slot].pressed && (double)r - frame_s <= seen[slot].want && !g_bot_real && type >= 8 && type < 12) {
+                const char k = "WDSA"[type - 8];
+                char* h = strchr(held, k);
+                if (h) memmove(h, h + 1, strlen(h));                       /* the end: let go */
+                else if (strlen(held) + 1 < sizeof held) { size_t n = strlen(held); held[n] = k; held[n + 1] = 0; }
+                seen[slot].pressed = 1;
+                seen[slot].r_press = r;
+                seen[slot].t_press = now;
+                fprintf(stderr, "[BOT] %s t=%.4f type=%u want=%.4f r=%.4f%c", h ? "release" : "hold", now, type, seen[slot].want, r, 10);
+            }
             if (!seen[slot].pressed && (double)r - frame_s <= seen[slot].want) {
                 const char* k = bot_keys_for(type, &flick);
                 if (nk + strlen(k) < sizeof keys) { memcpy(keys + nk, k, strlen(k)); nk += strlen(k); }
@@ -1133,8 +1172,13 @@ static DWORD WINAPI pad_bot(LPVOID arg)
                 fprintf(stderr, "[BOT] press t=%.4f type=%u want=%.4f r=%.4f\n", now, type, seen[slot].want, r);
             }
         }
-        for (int i = 0; i < 8; i++) if (!active[i]) seen[i].node = 0;
-        /* The counters of the result screen, by grade. */
+        for (int i = 0; i < 8; i++) {
+            if (active[i] || !seen[i].node) continue;
+            if (!seen[i].pressed)   /* a note that left the list before the bot pressed it: why a song has misses */
+                fprintf(stderr, "[BOT] unpressed t=%.4f type=%u r=%.4f%c", now, seen[i].type - 1, seen[i].r_last, 10);
+            seen[i].node = 0;
+        }
+        /* The counters of the result screen, by grade (+0x0C COOL, +0x10 GOOD ... ). */
         for (int i = 0; i < 12; i++) {
             const uint32_t c = guest_read32(0x012CCA00u + i * 4);
             if (c != counts[i]) {
@@ -1144,9 +1188,19 @@ static DWORD WINAPI pad_bot(LPVOID arg)
         }
         if (nk) {
             keys[nk] = 0;
-            if (g_bot_real) { if (release_at) real_send((const char*)g_pad_bot_keys, true); real_front(); real_send(keys, false); }
-            memcpy((void*)g_pad_bot_keys, keys, nk + 1);   /* REAL_BOT: only what to release; PAD_BOT is unset */
+            if (g_bot_real) {
+                if (release_at) real_send((const char*)g_pad_bot_keys, true);
+                real_front(); real_send(keys, false);
+                memcpy((void*)g_pad_bot_keys, keys, nk + 1);   /* REAL_BOT: only what to release; PAD_BOT is unset */
+            } else memcpy(tap, keys, nk + 1);
             release_at = now + 0.05;
+        }
+        if (!g_bot_real) {                                     /* what the pad shows: the taps and the holds */
+            char want_keys[12]; size_t n = 0;
+            for (const char* c = tap; *c && n + 1 < sizeof want_keys; c++) want_keys[n++] = *c;
+            for (const char* c = held; *c && n + 1 < sizeof want_keys; c++) if (!strchr(tap, *c)) want_keys[n++] = *c;
+            want_keys[n] = 0;
+            if (strcmp(want_keys, shown)) { memcpy(shown, want_keys, n + 1); memcpy((void*)g_pad_bot_keys, want_keys, n + 1); }
         }
     }
     return 0;
@@ -1282,7 +1336,10 @@ static int fps_user(void)                      /* the user's choice: FPS_MIN..FP
 }
 extern "C" void pad_set_fps_high(int high);   /* libs/input/cellPad.c, 0161 */
 extern "C" void rob_interp_set_active(int on);
-static int fps_eff(void) { return (g_menu_fps_same || g_fps_in_song) ? fps_pace(fps_user()) : 30; }
+/* Another EBOOT than BLUS31319: the frame rate work is all F's (its addresses), so that game runs at 30, its
+ * original pace. Set by fps_speed_init. */
+static int g_fps_lock30;
+static int fps_eff(void) { return g_fps_lock30 ? 30 : (g_menu_fps_same || g_fps_in_song) ? fps_pace(fps_user()) : 30; }
 static void fps_update_eff(void)
 {
     const int e = fps_eff();
@@ -1465,6 +1522,14 @@ static double steady_step(double dt, double due, double frame, double measured)
     return k >= 1.0 && k * frame <= 1.0 ? k * frame : measured;
 }
 
+/* What fps_guest_frame carries from one frame of the game to the next. */
+static struct {
+    double last, acc, due;            /* fps_guest_frame: the last frame's start, the 30 Hz tick phase, the time owed */
+    int last_fps;
+    float clk_last; double clk_moved; int clk_init;   /* the song clock's last value and when it last moved */
+    float wrote;                      /* the speed we left in the game last frame */
+} s_fg;
+
 static void fps_guest_frame(void)
 {
     if (!g_sample_tid) {
@@ -1473,15 +1538,27 @@ static void fps_guest_frame(void)
     }
     if (g_fps_aet_log < 0) { g_fps_aet_log = getenv("REFINE_AET_LOG") != NULL; g_fps_boot = qpc_seconds(); }
     rob_interp_frame_end();                   /* the tick's true pose back before any logic */
+    {   /* REFINE_STALL=<song s>:<ms>[,...] (diagnostic, test runs only): one frame that long when the song clock
+         * passes each second, to see what a stall does to the motions against the music. */
+        static std::vector<std::pair<float, int>> stalls; static int init;
+        if (!init) { init = 1; for (const char* p = getenv("REFINE_STALL"); p && *p;) {
+            float at = 0; int ms = 0, used = 0;
+            if (sscanf(p, "%f:%d%n", &at, &ms, &used) != 2) break;
+            stalls.push_back({at, ms}); p += used; if (*p == ',') p++; } }
+        if (!stalls.empty()) {
+            uint32_t cb = _byteswap_ulong(*(uint32_t*)(vm_base + 0x12CBE48)); float clk; memcpy(&clk, &cb, 4);
+            if (clk >= stalls.front().first) { Sleep(stalls.front().second); stalls.erase(stalls.begin()); }
+        }
+    }
     /* 0185: the keyboard and the pad are polled every frame, whether or not the game reads the pad in it (in
      * the menus its logic, and with it its pad read, runs on the 30 Hz ticks only); what a poll sees down is
      * kept for the game's next read (s_btn_latch). */
     cellPad_poll();
-    static double last, acc, due;
-    static int last_fps;
+    double& last = s_fg.last; double& acc = s_fg.acc; double& due = s_fg.due;
+    int& last_fps = s_fg.last_fps;
     {   /* 0163: song or PV = the song clock (0x12CBE48) moved. It stays "in song" while the game is stopped
          * (pause menu, speed 0) and ends 1 s after the clock stops with the game running. */
-        static float clk_last; static double clk_moved; static int clk_init;
+        float& clk_last = s_fg.clk_last; double& clk_moved = s_fg.clk_moved; int& clk_init = s_fg.clk_init;
         uint32_t cb = _byteswap_ulong(*(uint32_t*)(vm_base + 0x12CBE48)); float clk; memcpy(&clk, &cb, 4);
         uint32_t sb = _byteswap_ulong(*(uint32_t*)(vm_base + 0xC22F50)); float spd; memcpy(&spd, &sb, 4);
         const double t = qpc_seconds();
@@ -1520,8 +1597,16 @@ static void fps_guest_frame(void)
         /* A frame of a whole step is a load or a stall: at 30 fps the game goes on one step and loses the rest. Kept for
          * the next frames, the rest (up to a step) was played fast: the screens that open after a load came in up to
          * 20 % quicker (mode select's cards, 322 ms at 30 fps and 270 at 240; 2026-11-22). */
-        if (realtime && fps > 30 && step >= 1.0) due = 0.0;
-        if (due > 1.0) due = 1.0;
+        /* In a song it is the other way round (2026-11-24, the census of "39", PV 647): the song clock follows the
+         * music through a stall and the motions do not, so each stall of 50-100 ms left the dancer up to two steps
+         * behind for the rest of the song (12-14 frames by 40 s, run cs647_240; none in a run without stalls, p240).
+         * There the rest is kept, up to 4 steps, and played back one step a frame at most. REFINE_SONG_CATCHUP=0: as
+         * in the menus. */
+        static int catchup = -1;
+        if (catchup < 0) { const char* e = getenv("REFINE_SONG_CATCHUP"); catchup = !(e && *e == '0'); }
+        const bool keep_rest = catchup && g_fps_in_song == 1;
+        if (realtime && fps > 30 && step >= 1.0 && !keep_rest) due = 0.0;
+        if (due > (keep_rest ? 4.0 : 1.0)) due = keep_rest ? 4.0 : 1.0;
         if (due < -low) due = -low;
         g_fps_speed = (float)step;
     }
@@ -1531,7 +1616,7 @@ static void fps_guest_frame(void)
     memcpy(&v, &bits, 4);
     /* Ours = the very value we left there last frame (in real time it can be any (0, 1], so the range test
      * below is not enough). On the frame after a change, the speed we left was for the old rate. */
-    static float wrote;
+    float& wrote = s_fg.wrote;
     const int ours = v > 0.0f && v <= 1.0f && (v == wrote || trans || v >= 30.0f / fps - 0.001f);
     /* At speed 0 (the game stopped, as while loading a song) the g_fps_high patch steps
      * back: the flagged AET layers are what still moves. */
@@ -1653,7 +1738,15 @@ static void fps_speed_init(void)
     memcpy(&refresh, vm_base + 0xC00014, 4);
     memcpy(&thirty, vm_base + 0xBF2880, 4);
     if (_byteswap_ulong(thirty) != 0x41F00000 || _byteswap_ulong(refresh) != 0x426FC28F) {
-        fprintf(stderr, "[fps] not the BLUS31319 EBOOT: fps_target only sets the pace\n");
+        /* REFINE_FPS_ANY_EBOOT=1, diagnostic only: fps_target sets the pace of this other EBOOT too, nothing else, to
+         * see whether its logic follows real time or counts frames. */
+        if (getenv("REFINE_FPS_ANY_EBOOT")) {
+            fprintf(stderr, "[fps] not the BLUS31319 EBOOT: fps_target only sets the pace (REFINE_FPS_ANY_EBOOT)\n");
+            return;
+        }
+        fprintf(stderr, "[fps] not the BLUS31319 EBOOT: 30 fps, its original pace\n");
+        g_fps_lock30 = 1; g_fps_cur = 0; fps_update_eff();
+        _putenv_s("REFINE_FPS_TARGET", "30");   /* the libraries that read it at their init (cellPad) */
         return;
     }
     g_fps_speed = 30.0f / fps_target();
@@ -1888,7 +1981,11 @@ static char s_vfs_root[1024];
 static void derive_vfs_root(const char* eboot)
 {
     const char* env = getenv("PS3_VFS_ROOT");
-    if (env && *env) { ppu_vfs_root = env; return; }
+    if (env && *env) {   /* a copy: a game switch sets the variable again, and getenv's pointer would not outlive that */
+        snprintf(s_vfs_root, sizeof s_vfs_root, "%s", env);
+        ppu_vfs_root = s_vfs_root;
+        return;
+    }
 
     strncpy(s_vfs_root, eboot, sizeof s_vfs_root - 1);
     for (char* p = s_vfs_root; *p; p++) if (*p == '\\') *p = '/';
@@ -1984,6 +2081,158 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
     ppu_guest_call(opd, a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
+
+/* The game's side of the boot: everything that depends on the EBOOT, from loading it to the syscall table and the
+ * guest callback hook. The entry OPD, or 0 if the ELF did not load. */
+static uint32_t boot_title(const char* elf)
+{
+    const uint32_t entry = ppu_load_elf(elf);
+    if (!entry) {
+        fprintf(stderr, "ERROR: could not load %s\n", elf);
+        return 0;
+    }
+    fps_speed_init();       /* 0161: always, the rate can change in the running game; it is the original at 30 */
+    derive_vfs_root(elf);
+    printf("[boot] VFS root: %s\n", ppu_vfs_root);
+    init_title_from_paramsfo();
+    ps3_ffmpeg_get();
+
+    ppu_recomp_register();   /* lifted function table -> address map */
+    if (g_fps_rob_interp) rob_interp_init();   /* 6d option C: hooks two Rob task methods */
+    if (g_fps_rob_interp && fps_realtime()) realtime_init();
+    if (g_fps_rob_interp) {                    /* 2026-11-12: the menus' AET objects by real time */
+        const char* e = getenv("REFINE_AET_TIME"); g_fps_aet_time = !(e && *e == '0');
+        if (g_fps_aet_time) { ppu_register_function(0x172CC, hook_aet_basic); aet_time_init(); }
+    }
+    ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
+    ppu_hle_init();          /* firmware import NID -> HLE handlers */
+    ppu_sysprx_register();   /* boot-critical CRT */
+    ppu_fs_register();       /* cellFs over the game directory */
+    lv2_init_syscalls();     /* the lv2 syscall table */
+    /* The guest-callback hook (cellSysutil.c). */
+    g_ps3_guest_caller = harness_guest_caller;
+    if (g_frame_prof_on) g_frame_prof_guest = fp_guest;
+    return entry;
+}
+
+/* The game's main PPU thread runs on a host thread of its own. The stack is a reservation as for the game's other
+ * threads (sys_ppu_thread.c): 256 MB, committed as it is used. */
+static unsigned __stdcall guest_main(void* arg)
+{
+    ULONG guarantee = 256 * 1024;   /* room for the crash handler after a stack overflow, as the guest threads have */
+    SetThreadStackGuarantee(&guarantee);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                    &g_main_thread, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
+    const uint32_t entry = (uint32_t)(uintptr_t)arg;
+    printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n", entry, STACK_TOP);
+    const int rc = ppu_run(entry, STACK_TOP);
+    printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
+    return (unsigned)rc;
+}
+static HANDLE start_guest_main(uint32_t entry)
+{
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 256u * 1024 * 1024, guest_main, (void*)(uintptr_t)entry,
+                                      STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (h) SetThreadDescription(h, L"guest main");
+    return h;
+}
+
+/* REFINE_MEM_CENSUS=<s>[/<s>...] (diagnostic, off by default): at those seconds from the start, what the process's
+ * memory is made of (how much is the guest memory, and how much of that is pages of zeros). Committed private memory by kind (the guest's 4 GB, the executable's writable pages,
+ * the rest: heaps, stacks, the graphics driver), the working set, and the committed guest pages that are all zero. */
+static void mem_census(const char* when)
+{
+    PROCESS_MEMORY_COUNTERS_EX pm = {};   /* first: the scan below reads pages into the working set */
+    pm.cb = sizeof pm;
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+    unsigned long long guest = 0, guest_zero = 0, image = 0, mapped = 0, other = 0;
+    struct Big { void* base; unsigned long long size; };
+    static Big big[256];
+    int n_big = 0;
+    MEMORY_BASIC_INFORMATION mi;
+    for (uint8_t* p = nullptr; VirtualQuery(p, &mi, sizeof mi); p = (uint8_t*)mi.BaseAddress + mi.RegionSize) {
+        if (mi.State != MEM_COMMIT) continue;
+        const uint8_t* b = (const uint8_t*)mi.BaseAddress;
+        if (vm_base && b >= vm_base && b < vm_base + VM_SIZE) {
+            guest += mi.RegionSize;
+            if ((mi.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE)) && !(mi.Protect & PAGE_GUARD))
+                for (size_t o = 0; o < mi.RegionSize; o += 4096) {
+                    const uint64_t* q = (const uint64_t*)(b + o);
+                    bool z = true;
+                    for (int i = 0; i < 512; i++) if (q[i]) { z = false; break; }
+                    guest_zero += z ? 4096 : 0;
+                }
+        } else if (mi.Type == MEM_IMAGE) {
+            if (mi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) image += mi.RegionSize;
+        } else if (mi.Type == MEM_MAPPED) {
+            mapped += mi.RegionSize;
+        } else {
+            other += mi.RegionSize;
+            /* By allocation: the biggest ones are named below (heaps, thread stacks, the driver's blocks). */
+            if (n_big < 256) {
+                int i = 0;
+                while (i < n_big && big[i].base != mi.AllocationBase) i++;
+                if (i == n_big) { big[n_big].base = mi.AllocationBase; big[n_big].size = 0; n_big++; }
+                big[i].size += mi.RegionSize;
+            }
+        }
+    }
+    const double mb = 1048576.0;
+    fprintf(stderr, "[mem] %s: private %.1f MB, working set %.1f MB; guest committed %.1f MB (all-zero 4 KB pages "
+                    "%.1f MB), exe writable %.1f MB, mapped views %.1f MB, other private %.1f MB\n",
+            when, pm.PrivateUsage / mb, pm.WorkingSetSize / mb, guest / mb, guest_zero / mb, image / mb, mapped / mb,
+            other / mb);
+    /* The process heaps (the CRT's, the driver's...) by what they have committed, and the other allocations of 4 MB
+     * or more. */
+    HANDLE heaps[64];
+    const DWORD nh = GetProcessHeaps(64, heaps);
+    unsigned long long in_heaps = 0;
+    for (DWORD h = 0; h < nh && h < 64; h++) {
+        HEAP_SUMMARY hs = {};
+        hs.cb = sizeof hs;
+        if (HeapSummary(heaps[h], 0, &hs)) {
+            in_heaps += hs.cbCommitted;
+            if (hs.cbCommitted >= 4u << 20)
+                fprintf(stderr, "[mem]   heap %p: %.1f MB committed, %.1f MB in use\n", heaps[h], hs.cbCommitted / mb,
+                        hs.cbAllocated / mb);
+        }
+    }
+    fprintf(stderr, "[mem]   %lu heaps, %.1f MB committed in all\n", (unsigned long)nh, in_heaps / mb);
+    /* Each block's pages in the working set (QueryWorkingSetEx, in batches): committed is what the system promised,
+     * resident is what the block costs in RAM now. */
+    static PSAPI_WORKING_SET_EX_INFORMATION ws[4096];
+    for (int i = 0; i < n_big; i++) {
+        if (big[i].size < (4u << 20)) continue;
+        unsigned long long resident = 0;
+        for (uint8_t* p = (uint8_t*)big[i].base; VirtualQuery(p, &mi, sizeof mi) && mi.AllocationBase == big[i].base;
+             p = (uint8_t*)mi.BaseAddress + mi.RegionSize) {
+            if (mi.State != MEM_COMMIT) continue;
+            for (size_t o = 0; o < mi.RegionSize;) {
+                const size_t n = (mi.RegionSize - o) / 4096 < 4096 ? (mi.RegionSize - o) / 4096 : 4096;
+                for (size_t k = 0; k < n; k++) ws[k].VirtualAddress = (uint8_t*)mi.BaseAddress + o + k * 4096;
+                if (QueryWorkingSetEx(GetCurrentProcess(), ws, (DWORD)(n * sizeof ws[0])))
+                    for (size_t k = 0; k < n; k++) resident += ws[k].VirtualAttributes.Valid ? 4096 : 0;
+                o += n * 4096;
+            }
+        }
+        fprintf(stderr, "[mem]   block %p: %.1f MB, %.1f MB resident\n", big[i].base, big[i].size / mb, resident / mb);
+    }
+}
+static DWORD WINAPI mem_census_thread(LPVOID arg)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    for (const char* s = (const char*)arg; s && *s;) {
+        const double at = atof(s);
+        while ((GetTickCount64() - t0) / 1000.0 < at) Sleep(100);
+        char when[32];
+        snprintf(when, sizeof when, "%.0f s", at);
+        mem_census(when);
+        s = strchr(s, '/');
+        if (s) s++;
+    }
+    return 0;
+}
+
 extern "C" void refine_crash_report_install(void);   /* src/crash_report.cpp */
 int main(int argc, char** argv)
 {
@@ -2000,6 +2249,19 @@ int main(int argc, char** argv)
     /* 6b+6c p4: without an ELF on the command line (or with one that is not there), the disc folder
      * the player chose in the start screen: <folder>/PS3_GAME/USRDIR/EBOOT.elf. */
     static char elf_from_ini[1100];
+    /* A disc folder (the one with PS3_GAME) on the command line stands for its EBOOT.elf. */
+    static char elf_from_arg[1100];
+    if (argc >= 2) {
+        const DWORD at = GetFileAttributesA(argv[1]);
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) {
+            snprintf(elf_from_arg, sizeof elf_from_arg, "%s/PS3_GAME/USRDIR/EBOOT.elf", argv[1]);
+            /* That disc is the one mounted, whatever PS3_VFS_ROOT says. */
+            _putenv_s("PS3_VFS_ROOT", argv[1]);
+            static char* av[3]; av[0] = argv[0]; av[1] = elf_from_arg; av[2] = NULL;
+            argv = av; argc = 2;
+            fprintf(stderr, "[boot] disc folder on the command line: %s\n", elf_from_arg);
+        }
+    }
     if (g_game_folder[0] && (argc < 2 || GetFileAttributesA(argv[1]) == INVALID_FILE_ATTRIBUTES)) {
         snprintf(elf_from_ini, sizeof elf_from_ini, "%s/PS3_GAME/USRDIR/EBOOT.elf", g_game_folder);
         if (GetFileAttributesA(elf_from_ini) != INVALID_FILE_ATTRIBUTES) {
@@ -2034,35 +2296,9 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    uint32_t entry = ppu_load_elf(argv[1]);
-    if (!entry) {
-        fprintf(stderr, "ERROR: could not load %s\n", argv[1]);
-        return 1;
-    }
-    fps_speed_init();       /* 0161: always, the rate can change in the running game; it is the original at 30 */
+    uint32_t entry = boot_title(argv[1]);
+    if (!entry) return 1;
     g_flip_done = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-    derive_vfs_root(argv[1]);
-    printf("[boot] VFS root: %s\n", ppu_vfs_root);
-    init_title_from_paramsfo();
-    ps3_ffmpeg_get();
-
-    ppu_recomp_register();   /* lifted function table -> address map */
-    if (g_fps_rob_interp) rob_interp_init();   /* 6d option C: hooks two Rob task methods */
-    if (g_fps_rob_interp && fps_realtime()) realtime_init();
-    if (g_fps_rob_interp) {                    /* 2026-11-12: the menus' AET objects by real time */
-        const char* e = getenv("REFINE_AET_TIME"); g_fps_aet_time = !(e && *e == '0');
-        if (g_fps_aet_time) { ppu_register_function(0x172CC, hook_aet_basic); aet_time_init(); }
-    }
-    ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
-    ppu_hle_init();          /* firmware import NID -> HLE handlers */
-    ppu_sysprx_register();   /* boot-critical CRT */
-    ppu_fs_register();       /* cellFs over the game directory */
-    lv2_init_syscalls();     /* the lv2 syscall table */
-
-    /* Install the guest-callback hook, then start the frame clock. It no-ops
-     * until the title registers its vblank and flip handlers during init. */
-    g_ps3_guest_caller = harness_guest_caller;
     if (getenv("FRAME_PROF")) {
         for (int c = 0; c < FP_N; c++) g_fp_s[c] = (float*)malloc(FP_MAX * sizeof(float));
         g_frame_prof_on = 1;
@@ -2071,6 +2307,8 @@ int main(int argc, char** argv)
     /* 6b+6c: the port's settings menu (F1), hooks set before the frame clock runs. */
     { const char* rh = getenv("REFINE_RENDER_HEIGHT");
       port_menu_start(rh ? atoi(rh) : 720, fps_user()); }
+    /* The clocks start now; the guest callback hook (boot_title) no-ops until the title registers its vblank and flip
+     * handlers during init. */
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
     CreateThread(NULL, 1u * 1024 * 1024, vblank_clock, NULL, 0, NULL);
 
@@ -2083,8 +2321,6 @@ int main(int argc, char** argv)
         int s = atoi(w);
         if (s > 0) CreateThread(NULL, 256u * 1024, watchdog, (LPVOID)(uintptr_t)(s * 1000), 0, NULL);
     }
-    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                    &g_main_thread, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
     if (const char* md = getenv("MEM_DUMP"))
         CreateThread(NULL, 256u * 1024, mem_dump, (LPVOID)md, 0, NULL);
     if (const char* mb = getenv("MEM_BP"))
@@ -2110,21 +2346,22 @@ int main(int argc, char** argv)
         CreateThread(NULL, 256u * 1024, pace_log, (LPVOID)pc, 0, NULL);
     if (const char* fs = getenv("PS3_FRAMESTATS"))
         CreateThread(NULL, 256u * 1024, framestats, (LPVOID)fs, 0, NULL);
+    if (const char* mc = getenv("REFINE_MEM_CENSUS"))
+        CreateThread(NULL, 256u * 1024, mem_census_thread, (LPVOID)_strdup(mc), 0, NULL);   /* the environment moves */
     if (getenv("AUDIO_STALL")) {
         g_audio_stall_event = CreateEventW(NULL, FALSE, FALSE, NULL);
         CreateThread(NULL, 256u * 1024, audio_stall, NULL, 0, NULL);
     }
 
-    printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
-           entry, STACK_TOP);
-
-    int rc = ppu_run(entry, STACK_TOP);
-    printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
-
-    /* A title that called sys_process_exit never reaches this line: that path
-     * ends in the host exit(). Getting here means the entry function returned
-     * instead, so hand back the status the guest published if it published
-     * one. Returning a hardcoded 0 would report success for a run that never
-     * got anywhere. */
+    HANDLE gm = start_guest_main(entry);
+    if (!gm) {
+        fprintf(stderr, "ERROR: could not start the game's main thread (error %lu)\n", GetLastError());
+        return 1;
+    }
+    WaitForSingleObject(gm, INFINITE);
+    CloseHandle(gm);
+    /* A title that called sys_process_exit never gets here: that path ends in the host exit(). Getting here means the
+     * entry function returned instead, so hand back the status the guest published if it published one. Returning a
+     * hardcoded 0 would report success for a run that never got anywhere. */
     return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
 }

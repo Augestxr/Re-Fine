@@ -35,6 +35,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pose_math.h"
+
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +63,7 @@ struct Slot {
     int      used, has_cur, valid, pending;
     int      valid2;                         /* the tick before (prev2 -> prev) was a move too, not a cut */
     int      hold;                           /* a tick ahead (g_lead): the pose of after a cut came in on this tick */
+    float    last_dc;                        /* how far the skeleton's middle moved on the last tick (pose::is_break) */
     uint32_t ob_lo, ob_hi;                   /* this character's equipment objects */
     uint32_t seen;
     uint8_t  cur[(MAX_MATS + 1) * 64];       /* the tick's true pose, guest bytes (big endian) */
@@ -108,106 +111,13 @@ void write_pose(const Slot& s, const uint8_t* in)
     memcpy(vm_base + s.chara + 0x1F64, in + (size_t)(s.n1 + s.n2) * 64, 64);
 }
 
-/* Row-major 4x4, translation in [3], [7], [11]: v' = R*S*v + t. */
-struct Xf { float q[4], t[3], s[3]; int ok; };
-
-void decompose(const float* m, Xf& x)
-{
-    x.t[0] = m[3]; x.t[1] = m[7]; x.t[2] = m[11];
-    float c[3][3];                                   /* columns of R*S */
-    for (int j = 0; j < 3; j++) {
-        c[j][0] = m[j]; c[j][1] = m[4 + j]; c[j][2] = m[8 + j];
-        x.s[j] = sqrtf(c[j][0] * c[j][0] + c[j][1] * c[j][1] + c[j][2] * c[j][2]);
-    }
-    x.ok = x.s[0] > 1e-6f && x.s[1] > 1e-6f && x.s[2] > 1e-6f && m[12] == 0.0f && m[13] == 0.0f &&
-           m[14] == 0.0f && m[15] == 1.0f;
-    if (!x.ok) return;
-    float r[3][3];                                   /* r[row][col] */
-    for (int j = 0; j < 3; j++)
-        for (int i = 0; i < 3; i++) r[i][j] = c[j][i] / x.s[j];
-    const float det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
-                      r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
-                      r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-    if (det < 0.5f) { x.ok = 0; return; }            /* mirrored or sheared: lerp the elements */
-    const float tr = r[0][0] + r[1][1] + r[2][2];
-    float w, a, b, d;
-    if (tr > 0) {
-        const float k = sqrtf(tr + 1.0f) * 2;
-        w = 0.25f * k; a = (r[2][1] - r[1][2]) / k; b = (r[0][2] - r[2][0]) / k; d = (r[1][0] - r[0][1]) / k;
-    } else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
-        const float k = sqrtf(1.0f + r[0][0] - r[1][1] - r[2][2]) * 2;
-        w = (r[2][1] - r[1][2]) / k; a = 0.25f * k; b = (r[0][1] + r[1][0]) / k; d = (r[0][2] + r[2][0]) / k;
-    } else if (r[1][1] > r[2][2]) {
-        const float k = sqrtf(1.0f + r[1][1] - r[0][0] - r[2][2]) * 2;
-        w = (r[0][2] - r[2][0]) / k; a = (r[0][1] + r[1][0]) / k; b = 0.25f * k; d = (r[1][2] + r[2][1]) / k;
-    } else {
-        const float k = sqrtf(1.0f + r[2][2] - r[0][0] - r[1][1]) * 2;
-        w = (r[1][0] - r[0][1]) / k; a = (r[0][2] + r[2][0]) / k; b = (r[1][2] + r[2][1]) / k; d = 0.25f * k;
-    }
-    const float n = sqrtf(w * w + a * a + b * b + d * d);
-    x.q[0] = w / n; x.q[1] = a / n; x.q[2] = b / n; x.q[3] = d / n;
-}
-
-void compose(const Xf& x, float* m)
-{
-    const float w = x.q[0], a = x.q[1], b = x.q[2], d = x.q[3];
-    const float r[3][3] = {
-        {1 - 2 * (b * b + d * d), 2 * (a * b - d * w), 2 * (a * d + b * w)},
-        {2 * (a * b + d * w), 1 - 2 * (a * a + d * d), 2 * (b * d - a * w)},
-        {2 * (a * d - b * w), 2 * (b * d + a * w), 1 - 2 * (a * a + b * b)}};
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 3; j++) m[4 * i + j] = r[i][j] * x.s[j];
-        m[4 * i + 3] = x.t[i];
-    }
-    m[12] = 0; m[13] = 0; m[14] = 0; m[15] = 1;
-}
-
-void load16(const uint8_t* p, float* m) { for (int i = 0; i < 16; i++) m[i] = bef(p + 4 * i); }
-
-/* Largest move and turn of any bone between two poses (the world matrix included). */
+/* The pose math (decompose, compose, the largest move between two poses, the blend of three) is in src/pose_math.h. */
+using pose::Xf;
+using pose::load16;
 int g_jump_bone_m, g_jump_bone_deg;              /* which bone gave each maximum (diagnostic) */
-
 void pose_jump(const uint8_t* a, const uint8_t* b, int n, float& max_m, float& max_deg)
 {
-    max_m = 0; max_deg = 0; g_jump_bone_m = -1; g_jump_bone_deg = -1;
-    for (int k = 0; k < n; k++) {
-        float ma[16], mb[16];
-        load16(a + 64 * k, ma); load16(b + 64 * k, mb);
-        Xf xa, xb;
-        decompose(ma, xa); decompose(mb, xb);
-        const float dx = mb[3] - ma[3], dy = mb[7] - ma[7], dz = mb[11] - ma[11];
-        const float dm = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (dm > max_m) { max_m = dm; g_jump_bone_m = k; }
-        if (xa.ok && xb.ok) {
-            float dot = fabsf(xa.q[0] * xb.q[0] + xa.q[1] * xb.q[1] + xa.q[2] * xb.q[2] + xa.q[3] * xb.q[3]);
-            if (dot > 1) dot = 1;
-            const float deg = 2 * acosf(dot) * 57.29578f;
-            if (deg > max_deg) { max_deg = deg; g_jump_bone_deg = k; }
-        }
-    }
-}
-
-void blend_pose(const uint8_t* a, const uint8_t* b, int n, float t, uint8_t* out)
-{
-    for (int k = 0; k < n; k++) {
-        float ma[16], mb[16], mo[16];
-        load16(a + 64 * k, ma); load16(b + 64 * k, mb);
-        Xf xa, xb, xo;
-        decompose(ma, xa); decompose(mb, xb);
-        if (xa.ok && xb.ok) {
-            float dot = xa.q[0] * xb.q[0] + xa.q[1] * xb.q[1] + xa.q[2] * xb.q[2] + xa.q[3] * xb.q[3];
-            const float sg = dot < 0 ? -1.0f : 1.0f;
-            float n2 = 0;
-            for (int i = 0; i < 4; i++) { xo.q[i] = (1 - t) * xa.q[i] + t * sg * xb.q[i]; n2 += xo.q[i] * xo.q[i]; }
-            n2 = sqrtf(n2);
-            for (int i = 0; i < 4; i++) xo.q[i] /= n2;
-            for (int i = 0; i < 3; i++) { xo.t[i] = xa.t[i] + t * (xb.t[i] - xa.t[i]); xo.s[i] = xa.s[i] + t * (xb.s[i] - xa.s[i]); }
-            compose(xo, mo);
-        } else {
-            for (int i = 0; i < 16; i++) mo[i] = ma[i] + t * (mb[i] - ma[i]);
-        }
-        for (int i = 0; i < 16; i++) wbef(out + 64 * k + 4 * i, mo[i]);
-    }
+    pose::jump(a, b, n, max_m, max_deg, &g_jump_bone_m, &g_jump_bone_deg);
 }
 
 /* 2026-11-11: the pose between ticks on a quadratic B-spline of the last three tick poses, not a straight line
@@ -233,38 +143,13 @@ int g_curve = 1;
 inline void curve_w(float u, float w[3])
 {
     if (!g_curve) { bspline_w(u, w); return; }
-    const float u2 = u * u, u3 = u2 * u, h = (u3 - 2 * u2 + u) * 0.5f;
-    w[0] = -h;
-    w[1] = (2 * u3 - 3 * u2 + 1) - (u3 - u2);
-    w[2] = (-2 * u3 + 3 * u2) + h + (u3 - u2);
+    pose::cubic_w(u, w);
 }
 
 void blend_pose3(const uint8_t* a, const uint8_t* b, const uint8_t* c, int n, float u, uint8_t* out)
 {
     float w[3]; curve_w(u, w);
-    for (int k = 0; k < n; k++) {
-        float ma[16], mb[16], mc[16], mo[16];
-        load16(a + 64 * k, ma); load16(b + 64 * k, mb); load16(c + 64 * k, mc);
-        Xf xa, xb, xc, xo;
-        decompose(ma, xa); decompose(mb, xb); decompose(mc, xc);
-        if (xa.ok && xb.ok && xc.ok) {
-            const float da = xa.q[0] * xb.q[0] + xa.q[1] * xb.q[1] + xa.q[2] * xb.q[2] + xa.q[3] * xb.q[3];
-            const float dc = xc.q[0] * xb.q[0] + xc.q[1] * xb.q[1] + xc.q[2] * xb.q[2] + xc.q[3] * xb.q[3];
-            const float sa = da < 0 ? -1.0f : 1.0f, sc = dc < 0 ? -1.0f : 1.0f;
-            float n2 = 0;
-            for (int i = 0; i < 4; i++) { xo.q[i] = w[0] * sa * xa.q[i] + w[1] * xb.q[i] + w[2] * sc * xc.q[i]; n2 += xo.q[i] * xo.q[i]; }
-            n2 = sqrtf(n2);
-            for (int i = 0; i < 4; i++) xo.q[i] /= n2;
-            for (int i = 0; i < 3; i++) {
-                xo.t[i] = w[0] * xa.t[i] + w[1] * xb.t[i] + w[2] * xc.t[i];
-                xo.s[i] = w[0] * xa.s[i] + w[1] * xb.s[i] + w[2] * xc.s[i];
-            }
-            compose(xo, mo);
-        } else {
-            for (int i = 0; i < 16; i++) mo[i] = w[0] * ma[i] + w[1] * mb[i] + w[2] * mc[i];
-        }
-        for (int i = 0; i < 16; i++) wbef(out + 64 * k + 4 * i, mo[i]);
-    }
+    pose::blend3(a, b, c, n, w, out);
 }
 
 /* Put back the tick's pose where the blend still is. Anything else in memory now was
@@ -477,7 +362,7 @@ void chara_frame(uint32_t chara, float alpha)
     const size_t nb = slot_bytes(*s);
     const int nm = (int)(n1 + n2 + 1);
     uint8_t now[(MAX_MATS + 1) * 64];
-    int jumped = 0;
+    int jumped = 0, moved_off = 0;
     read_pose(*s, now);
     if (!s->has_cur) {
         memcpy(s->cur, now, nb); s->has_cur = 1; s->valid = 0; g_st.snap_first++;
@@ -492,6 +377,12 @@ void chara_frame(uint32_t chara, float alpha)
             if (jd > g_st.max_deg) g_st.max_deg = jd;
             s->valid = jm <= ROB_JUMP_M && jd <= ROB_JUMP_DEG;
             jumped = !s->valid;
+            const float dc = pose::centre_move(s->prev, s->cur, s->n1, s->n2);
+            moved_off = pose::is_break(dc, s->last_dc);
+            if (g_stats && moved_off)
+                fprintf(stderr, "[rob-interp] break chara %08X song %.3f s frame %u: middle %.3f m (tick before %.3f m)%s\n",
+                        chara, rdf(0x12CBE48), g_frame, dc, s->last_dc, g_cam_snap ? " on a cut" : "");
+            s->last_dc = dc;
             if (g_stats && (jm > 0.25f || jd > 40.0f))     /* near or over a threshold: which bone */
                 fprintf(stderr, "[rob-interp] tick song %.3f s: %.3f m (bone %d) %.1f deg (bone %d) of %d%s\n",
                         rdf(0x12CBE48), jm, g_jump_bone_m, jd, g_jump_bone_deg, nm, s->valid ? "" : " JUMP");
@@ -509,13 +400,22 @@ void chara_frame(uint32_t chara, float alpha)
     } else if (g_ticked) {
         memcpy(s->prev2, s->prev, nb); s->valid2 = s->valid;
         memcpy(s->prev, s->cur, nb);                 /* a tick that left the pose as it was */
-        s->valid = 1;
+        s->valid = 1; s->last_dc = 0;
     }
+    /* A camera cut on this tick (g_cam_snap: the tick is the cut's frame, cut_tick). Without the lead the pose of after
+     * the cut came in now: no blend across it. With the lead it usually came a tick ago (held below) and this tick's
+     * blend is all after the cut; but a new motion the script starts on the cut itself cannot come early, and then the
+     * pose of before the cut is still prev: drawn blended, the character stayed in the old place in the new shot for a
+     * tick (Senbonzakura at 360 fps, cut 54.839 s, 0.63 m: 6 frames, tools/cut_cmp.py). So a jump or a break on the
+     * cut's tick is drawn unblended at once and never held. */
     const int lead = g_lead && port_in_song() == 1;
-    if (g_ticked && g_cam_snap && !lead) s->valid = 0;   /* a camera cut on this tick: no blend across it */
+    if (g_ticked && g_cam_snap && (!lead || jumped || moved_off)) s->valid = 0;
     if (g_ticked) {
         if (s->hold) s->valid = 0;                   /* the cut's own tick */
-        s->hold = lead && jumped && !s->hold && g_blend;
+        /* 2026-12-03: holding on the cut's own tick kept the pose of before the cut in the new shot for a whole tick
+         * (cut 18.970 s, 23 m: 6 frames at 360 fps); a break under the jump thresholds (cuts 15.699 s, 0.32 m, and
+         * 56.374 s, 0.10 m) was blended into the last frames of the old shot. */
+        s->hold = lead && (jumped || moved_off) && !s->hold && !g_cam_snap && g_blend;
         if (s->hold) held_objects(*s);
     }
     if (s->hold) {                        /* the pose of after the cut is early: the one before stays */
@@ -724,12 +624,24 @@ void cam_delay_apply(void)
 float g_cam_trace_at = -1.0f, g_cam_trace_end = -1.0f;
 /* REFINE_ROB_TRACE=<from>-<to> (song seconds, diagnostic): where every character is drawn, a line per frame and
  * character: its order in the list, the middle of its skeleton in the world, its frame and the camera's view point.
- * tools/rob_cmp.py compares two runs. */
+ * tools/rob_cmp.py compares two runs. With r<from>-<to> the stretch is in seconds of the run and outside the songs
+ * as well (the results screen); those lines add the motion's frame data (frame, frame count, stop frame). */
 float g_rt_from = -1.0f, g_rt_to = -1.0f;
+int g_rt_run;
+uint32_t frame_data(uint32_t chara);
+
 void rob_trace(uint32_t task)
 {
-    const float song = rdf(0x12CBE48);
-    if (song < g_rt_from || song > g_rt_to || port_in_song() != 1) return;
+    float song = rdf(0x12CBE48);
+    if (g_rt_run) {
+        static LARGE_INTEGER t0, f;
+        LARGE_INTEGER now;
+        if (!t0.QuadPart) { QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&f); }
+        QueryPerformanceCounter(&now);
+        const float t = (float)((double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart);
+        if (t < g_rt_from || t > g_rt_to) return;
+        song = t;
+    } else if (song < g_rt_from || song > g_rt_to || port_in_song() != 1) return;
     const uint32_t head = rd32(task + 0x60);
     uint32_t node = head ? rd32(head) : 0;
     for (int i = 0; node && node != head && i < 16; i++, node = rd32(node)) {
@@ -744,6 +656,13 @@ void rob_trace(uint32_t task)
         for (int k = 0; k < 3; k++) c[k] /= n;
         for (int k = 0; k < 3; k++)
             w[k] = (float)(rdf(W + 16 * k) * c[0] + rdf(W + 16 * k + 4) * c[1] + rdf(W + 16 * k + 8) * c[2]) + rdf(W + 16 * k + 12);
+        if (g_rt_run) {
+            const uint32_t fd = frame_data(chara);
+            fprintf(stderr, "[robr] %.4f %d %08X %.4f %.4f %.4f %.3f fd %.2f %.2f %.2f %d song %d clock %.4f%c", song, i, chara, w[0], w[1], w[2],
+                    rdf(chara + 0x4AC), fd ? rdf(fd) : -9.0f, fd ? rdf(fd + 0xC) : -9.0f, fd ? rdf(fd + 0x14) : -9.0f,
+                    fd ? (int)rd32(fd + 0x18) : -9, port_in_song(), rdf(0x12CBE48), 10);
+            continue;
+        }
         fprintf(stderr, "[rob] %.4f %d %.4f %.4f %.4f %.3f %.3f %.3f %.3f%c", song, i, w[0], w[1], w[2], rdf(chara + 0x4AC),
                 rdf(CAM_BASE), rdf(CAM_BASE + 4), rdf(CAM_BASE + 8), 10);
     }
@@ -808,6 +727,7 @@ struct Hair {
     std::vector<HW> words;
 };
 Hair g_hair[MAX_CHARA];
+std::vector<uint8_t> g_hair_post;     /* hair_post's scratch, here so that the game switch can empty it */
 int  g_hair_on = 0;                   /* off by default (2026-11-09): the author saw it worse, hair stiff; REFINE_HAIR_BLEND=1 */
 struct { uint32_t ticks, blends, rejected, stale, dropped, big, words_last, words_max, frames; float max_delta; double ms_sum, ms_tick_sum, ms_max; } g_hs;
 
@@ -913,7 +833,7 @@ void hair_pre(uint32_t head, int tick, float alpha)
 void hair_post(ppu_context* ctx, uint32_t head, int tick, float alpha)
 {
     if (!g_hair_on) return;
-    static std::vector<uint8_t> post;
+    std::vector<uint8_t>& post = g_hair_post;
     for (uint32_t nd = head ? rd32(head) : 0, i = 0; nd && nd != head && i < 16; i++, nd = rd32(nd)) {
         const uint32_t chara = rd32(nd + 8);
         if (!chara || (rd32(chara + 0x320) & 1)) continue;
@@ -1598,6 +1518,18 @@ void cut_tick(ppu_context* ctx)
     g_cut_ticks++;
 }
 
+}  // namespace
+
+/* src/realtime.cpp: the song task did something the character tasks have to see in this same frame (the end of a song:
+ * it resets the singers, and at 30 fps the character tasks set them up in that frame), on a frame without a 30 Hz
+ * step: the flagged character tasks run once now, as on a cut. */
+extern "C" void rob_interp_step_now(ppu_context* ctx)
+{
+    if (g_active) cut_tick(ctx);
+}
+
+namespace {
+
 /* 2026-11-12: the characters of the menus (Home, the module and song setup rooms). There the tasks' logic waits
  * for a 30 Hz tick (g_fps_menu_hold in src/main.cpp), so TaskRobDisp::Ctrl ran on the ticks only, at speed 1.0,
  * and the character and its hair moved at 30 Hz. Now, in the menus: Ctrl takes the phase since the last tick from
@@ -1857,7 +1789,7 @@ extern "C" void rob_interp_init(void)
     if (const char* c = getenv("REFINE_EXPR_BLEND")) g_expr_on = atoi(c) != 0;
     if (const char* c = getenv("REFINE_HAIR_A3D")) g_a3d_on = atoi(c) != 0;
     if (const char* c = getenv("REFINE_TAIL_TRACE")) g_tail_at = (float)atof(c);
-    if (const char* c = getenv("REFINE_ROB_TRACE")) sscanf(c, "%f-%f", &g_rt_from, &g_rt_to);
+    if (const char* c = getenv("REFINE_ROB_TRACE")) { g_rt_run = *c == 'r'; sscanf(c + g_rt_run, "%f-%f", &g_rt_from, &g_rt_to); }
     if (const char* c = getenv("REFINE_CAM_TRACE")) g_cam_trace_at = (float)atof(c);
     if (!g_blend) g_cam_delay = 0;                   /* no blend, no lag to follow */
     if (!g_blend) g_cut_tick = 0;
@@ -1922,3 +1854,4 @@ extern "C" void rob_interp_frame_end(void)
     anchor_restore();
     cam_restore();
 }
+

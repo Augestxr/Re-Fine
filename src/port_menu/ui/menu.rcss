@@ -18,56 +18,91 @@ body {
 @keyframes fade-in  { from { opacity: 0; } to { opacity: 1; } }
 @keyframes fade-out { from { opacity: 1; } to { opacity: 0; } }
 .closing { animation: 0.12s quadratic-in fade-out; }
+/* What a closing screen ends at is also its plain value: RmlUi 6.3 takes an animated property away when the
+ * animation ends (Element.cpp, the completed ones), so a fade-out without it put the screen back whole until
+ * hide_el took "shown" away 60 ms later: a flash of the panel on every close (2026-12-03). */
+.closing { opacity: 0; }
 
 #dim { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; }
 #dim.shown { display: block; animation: 0.18s cubic-out fade-in; }
 #dim.shown.closing { animation: 0.12s quadratic-in fade-out; }
 
-/* ---- Settings: the sheet, 64 % of the width from the left edge, full height ---- */
+/* ---- Settings: "SETLIST 2" (2026-12-03, docs/diseno_menu.md). The sheet from the left edge, full height, its width
+ * from port_menu.cpp (layout_panel: 76 % of the window, 1300-1560 dp, all of it on a narrow one). On it, from the
+ * top: the header (brand, game, fps, clock, Quit, close), the tracks as one strip that L1/R1 walk, and two columns,
+ * the rows and the liner notes of the focused one; the button help at the foot. ---- */
 #panel {
     position: absolute;
     left: 0; top: 0;
-    width: 64%; height: 100%;
+    width: 76%; height: 100%;
     box-sizing: border-box;
     display: none;
 }
 #panel.shown { display: block; }
+/* The panel slides with margin-left, not transform: under a transform RmlUi clips the scrolling list with a mask,
+   which this renderer does not draw, and the rows scrolled out of view showed over the description while it went
+   away (the author's video, 2026-11-24). A margin keeps the list's plain rectangle clip. */
 @keyframes panel-in {
-    from { opacity: 0; transform: translateX(-90dp); }
-    to   { opacity: 1; transform: translateX(0dp); }
+    from { opacity: 0; margin-left: -90dp; }
+    to   { opacity: 1; margin-left: 0dp; }
 }
 @keyframes panel-out {
-    from { opacity: 1; transform: translateX(0dp); }
-    to   { opacity: 0; transform: translateX(-60dp); }
+    from { opacity: 1; margin-left: 0dp; }
+    to   { opacity: 0; margin-left: -60dp; }
 }
 #panel.open { animation: 0.2s quintic-out panel-in; }
-#panel.shown.closing { animation: 0.12s quadratic-in panel-out; }
+#panel.shown.closing { animation: 0.12s quadratic-in panel-out; opacity: 0; margin-left: -60dp; }
+/* Closing: the children's entrances stop, so that none keeps an opacity of its own and all of it fades as one. */
+#panel.closing .row, #panel.closing .sect, #panel.closing #desc, #panel.closing #p_bigno, #panel.closing #sview { animation: none; }
 /* The sheet itself and its lane edge: two skewed slabs behind the content (the content is not skewed). */
 #p_glow   { position: absolute; left: -30%; right: 0; top: -2%; height: 104%; transform: skewX(-12deg); }
 #p_accent { position: absolute; right: -14dp; width: 6dp; top: -2%; height: 104%; transform: skewX(-12deg); }
+/* The track number of the open tab, poster size, one shade over the sheet. */
+#p_bigno { position: absolute; right: 240dp; bottom: 70dp; font-family: "Dela Gothic One"; font-size: 300dp; line-height: 300dp; }
+@keyframes bigno-in { from { opacity: 0; transform: translateX(-40dp); } to { opacity: 1; transform: translateX(0dp); } }
+#p_bigno.swap { animation: 0.22s quintic-out bigno-in; }
 
-/* The track index: the tabs, one under another, numbered. */
-#ptop { position: absolute; left: 0; top: 0; width: 330dp; height: 100%; }
-#tabs { position: absolute; left: 64dp; top: 150dp; width: 260dp; z-index: 2; }
-.tab {
-    display: block;
-    font-family: "Chakra Petch"; font-weight: bold; font-style: italic;
-    font-size: 30dp; letter-spacing: 1dp;
-    text-transform: uppercase;
-    height: 58dp; line-height: 58dp;
-}
-.tno { font-family: "IBM Plex Mono"; font-weight: 500; font-style: normal; font-size: 16dp; letter-spacing: 0; margin-right: 14dp; }
-#tab_ink { position: absolute; left: 0; top: 150dp; width: 318dp; height: 58dp; z-index: 1; transform: translateY(0px); }
-#tab_ink.live { transition: transform 0.16s quintic-out; }
+#phead { position: absolute; left: 64dp; right: 170dp; top: 30dp; height: 52dp; line-height: 52dp; white-space: nowrap; }
+#h_brand { font-family: "Dela Gothic One"; font-size: 30dp; }
+#h_game { font-family: "IBM Plex Mono"; font-size: 14dp; letter-spacing: 2dp; text-transform: uppercase;
+          margin-left: 18dp; padding: 3dp 10dp; border-width: 1dp; vertical-align: middle; }
+#h_right { position: absolute; right: 0; top: 0; height: 52dp; line-height: 52dp; white-space: nowrap; }
+#h_fps { font-family: "IBM Plex Mono"; font-size: 16dp; padding: 4dp 10dp; }
+#h_clock { font-family: "IBM Plex Mono"; font-size: 16dp; margin: 0 22dp 0 14dp; }
+#h_quit { display: inline-block; vertical-align: middle; height: 36dp; line-height: 34dp; padding: 0 14dp 0 4dp; margin-right: 12dp;
+          box-sizing: border-box; border-width: 1dp;
+          font-family: "IBM Plex Mono"; font-size: 14dp; letter-spacing: 2dp; text-transform: uppercase; }
+#h_quit.gone { display: none; }
+#h_quit .kg { margin-right: 8dp; height: 26dp; line-height: 26dp; min-width: 26dp; }
 #xclose {
-    position: absolute; left: 64dp; top: 62dp;
-    width: 40dp; height: 40dp; line-height: 38dp; text-align: center;
-    font-family: "IBM Plex Mono"; font-size: 28dp; border-width: 1dp;
+    display: inline-block; vertical-align: middle;
+    width: 36dp; height: 36dp; line-height: 34dp; text-align: center; box-sizing: border-box;
+    font-family: "IBM Plex Mono"; font-size: 26dp; border-width: 1dp;
 }
 
-#cols { position: absolute; left: 356dp; right: 150dp; top: 96dp; bottom: 0; }
+/* The tracks: one strip, L1 and R1 at its ends, a slanted teal block under the open one. */
+#tabs { position: absolute; left: 64dp; right: 170dp; top: 100dp; height: 60dp; white-space: nowrap; }
+.tkey { margin: 0 14dp 0 0; }
+#tk_r { margin: 0 0 0 14dp; }
+.tab {
+    position: relative;
+    display: inline-block;
+    font-family: "Chakra Petch"; font-weight: bold; font-style: italic;
+    font-size: 25dp; letter-spacing: 1dp;
+    text-transform: uppercase;
+    height: 60dp; line-height: 60dp; padding: 0 16dp;   /* 8 tabs (QUICK first) in a 1300 dp sheet */
+}
+.tno { font-family: "IBM Plex Mono"; font-weight: 500; font-style: normal; font-size: 14dp; letter-spacing: 0; margin-right: 10dp; }
+/* The inks show with visibility, not opacity: an element with an opacity of its own keeps it while the panel fades
+   (RmlUi inherits opacity, it does not multiply it), and the focus block stayed whole after the rest had gone. */
+#tab_ink { position: absolute; left: 0; top: 0; height: 60dp; width: 0; visibility: hidden; transform: translateX(0px); }
+#tab_ink.live { visibility: visible; transition: transform 0.16s quintic-out; }
+#tab_ink .sk { position: absolute; left: 0; right: 0; top: 0; bottom: 0; transform: skewX(-12deg); }
+#tabs_line { position: absolute; left: 64dp; right: 170dp; top: 172dp; height: 1dp; }
+
+#cols { position: absolute; left: 64dp; right: 170dp; top: 196dp; bottom: 92dp; }
 #list {
-    position: absolute; left: 0; right: 0; top: 0; bottom: 330dp;
+    position: absolute; left: 0; right: 500dp; top: 0; bottom: 0;
     overflow-y: auto;
     padding: 0 12dp 12dp 0;
     box-sizing: border-box;
@@ -75,19 +110,20 @@ body {
 .tablist { display: none; position: relative; }
 .tablist.shown { display: block; }
 .pill {
-    position: absolute; left: 0; right: 0; top: 0; height: 44dp;
-    opacity: 0; transform: translateY(0px);
+    position: absolute; left: 0; right: 0; top: 0; height: 48dp;
+    visibility: hidden; transform: translateY(0px);
 }
-.pill.live { opacity: 1; transition: transform 0.14s quintic-out; }
+.pill.live { visibility: visible; transition: transform 0.14s quintic-out; }
 .sect {
     position: relative;
     font-family: "IBM Plex Mono"; font-weight: 500;
-    font-size: 15dp; letter-spacing: 3dp; text-transform: uppercase;
-    padding: 26dp 16dp 8dp 16dp;
+    font-size: 14dp; letter-spacing: 3dp; text-transform: uppercase;
+    padding: 26dp 16dp 10dp 16dp;
 }
+.tablist > .sect:nth-child(2) { padding-top: 4dp; }   /* the first child is the pill */
 .row {
     position: relative;
-    height: 44dp; line-height: 44dp;
+    height: 48dp; line-height: 48dp;
     padding: 0 16dp;
 }
 @keyframes row-in1 { from { opacity: 0; transform: translateX(-22dp); } to { opacity: 1; transform: translateX(0dp); } }
@@ -114,32 +150,59 @@ body {
     transition: transform 0.14s quintic-out;
 }
 .row.focus .rlabel { transform: translateX(8dp); }
-.rval { position: absolute; right: 16dp; top: 0; font-family: "IBM Plex Mono"; font-weight: 500; font-size: 19dp; }
-@keyframes bump {
-    from { transform: translateX(7dp); }
-    to   { transform: translateX(0dp); }
-}
-.rval.bump { animation: 0.12s cubic-out bump; }
+.rval { position: absolute; right: 16dp; top: 0; height: 48dp; line-height: 48dp; white-space: nowrap;
+        font-family: "IBM Plex Mono"; font-weight: 500; font-size: 19dp; }
+/* A value that changes gives a small knock toward the side pressed; one at its end, a smaller one. */
+@keyframes bump  { from { transform: translateX(7dp); }  to { transform: translateX(0dp); } }
+@keyframes bumpl { from { transform: translateX(-7dp); } to { transform: translateX(0dp); } }
+@keyframes nudge  { from { transform: translateX(3dp); }  to { transform: translateX(0dp); } }
+@keyframes nudgel { from { transform: translateX(-3dp); } to { transform: translateX(0dp); } }
+.rval.bump   { animation: 0.12s cubic-out bump; }
+.rval.bumpl  { animation: 0.12s cubic-out bumpl; }
+.rval.nudge  { animation: 0.10s cubic-out nudge; }
+.rval.nudgel { animation: 0.10s cubic-out nudgel; }
 .rval .soon { font-size: 14dp; letter-spacing: 1dp; text-transform: uppercase; padding: 2dp 8dp; }
 .rval .slot { display: inline-block; min-width: 90dp; text-align: center; margin-left: 8dp; padding: 0 8dp; height: 32dp; line-height: 32dp; border-width: 1dp; }
+/* A choice: its arrows (the one at an end goes dim: the value stops there) and, on the focused row, where it is
+   among the values: one mark each, or a bar for long lists. */
+.arr { padding: 0 6dp; }
+.pips { display: none; position: absolute; right: 4dp; bottom: 6dp; height: 3dp; line-height: 3dp; font-size: 3dp; white-space: nowrap; }
+.row.focus .pips { display: block; }
+.pip { display: inline-block; vertical-align: top; width: 12dp; height: 3dp; margin-left: 3dp; }
+.track { display: none; position: absolute; left: 4dp; right: 4dp; bottom: 6dp; height: 3dp; }
+.row.focus .track { display: block; }
+.fill { display: block; height: 3dp; }
+/* On / off: both words, the one in effect filled. */
+.seg { display: inline-block; vertical-align: middle; min-width: 56dp; padding: 0 10dp; height: 30dp; line-height: 28dp; margin-left: 6dp;
+       box-sizing: border-box; border-width: 1dp; text-align: center;
+       font-family: "IBM Plex Mono"; font-size: 15dp; letter-spacing: 1dp; text-transform: uppercase; }
+/* A button: the key that runs it, on the focused row. */
+.go { display: none; }
+.row.focus .go { display: inline-block; vertical-align: middle; }
+/* Button and key glyphs (help, header, the strip's ends): Dela Gothic One has the PlayStation shapes. */
+.kg { display: inline-block; vertical-align: middle; min-width: 28dp; height: 28dp; line-height: 28dp; padding: 0 7dp; margin-right: 9dp;
+      box-sizing: border-box; text-align: center; font-family: "Dela Gothic One"; font-size: 14dp; letter-spacing: 0; font-style: normal; }
+.go .kg { margin-right: 0; }
 
-/* The liner notes: what the focused row does, under the list, behind a hairline. */
-#desc { position: absolute; left: 0; right: 0; bottom: 64dp; height: 250dp; border-top-width: 1dp; padding: 22dp 230dp 0 16dp; box-sizing: border-box; }
+/* The liner notes: what the focused row does, beside the list behind a hairline. Overflow hidden so that a longer
+ * one can never run into the help under it (the author's screenshot, 2026-11-23). */
+#desc { position: absolute; right: 0; top: 0; bottom: 0; width: 440dp; box-sizing: border-box; padding: 4dp 0 0 36dp;
+        border-left-width: 1dp; overflow: hidden; }
 @keyframes desc-in {
     from { opacity: 0; transform: translateX(-12dp); }
     to   { opacity: 1; transform: translateX(0dp); }
 }
 #desc.swap { animation: 0.16s cubic-out desc-in; }
+#desc_pos { font-family: "IBM Plex Mono"; font-size: 14dp; letter-spacing: 2dp; text-transform: uppercase; margin-bottom: 16dp; }
 #desc_title {
     font-family: "Chakra Petch"; font-weight: bold; font-style: italic;
-    font-size: 28dp; letter-spacing: 1dp; text-transform: uppercase;
-    margin-bottom: 10dp;
+    font-size: 30dp; line-height: 36dp; letter-spacing: 1dp; text-transform: uppercase;
+    margin-bottom: 14dp;
 }
-#desc_bar { display: none; }
 #desc_text { font-size: 20dp; line-height: 30dp; }
-#desc_note { font-family: "IBM Plex Mono"; font-size: 16dp; margin-top: 12dp; padding: 6dp 12dp; border-left-width: 4dp; }
+#desc_note { font-family: "IBM Plex Mono"; font-size: 16dp; margin-top: 16dp; padding: 6dp 12dp; border-left-width: 4dp; word-break: break-word; }
 #desc_note:empty { display: none; }
-#sview { display: none; position: absolute; right: 0; top: 18dp; width: 210dp; }
+#sview { display: none; position: relative; margin-top: 26dp; width: 210dp; }
 #sview.shown { display: block; animation: 0.16s cubic-out fade-in; }
 #sv_box { position: relative; width: 200dp; height: 200dp; border-width: 2dp; border-radius: 100dp; }
 #sv_leave, #sv_dz, #sv_dot { position: absolute; }
@@ -149,47 +212,21 @@ body {
 #sv_txt { font-family: "IBM Plex Mono"; font-size: 15dp; margin-top: 6dp; }
 
 #help {
-    position: absolute; left: 372dp; right: 150dp; bottom: 0; height: 64dp; line-height: 64dp;
+    position: absolute; left: 64dp; right: 170dp; bottom: 0; height: 92dp; line-height: 92dp; white-space: nowrap;
     font-family: "IBM Plex Mono"; font-size: 15dp;
 }
-.hk { margin-right: 18dp; padding: 4dp 0; border-bottom-width: 2dp; }
+.hk { margin-right: 26dp; }
+
+/* A narrow window (port_menu.cpp, layout_panel): the notes go under the rows, the strip gets smaller. */
+#panel.tight #list { right: 0; bottom: 290dp; }
+#panel.tight #desc { left: 0; width: auto; top: auto; height: 276dp; border-left-width: 0; border-top-width: 1dp; padding: 18dp 240dp 0 16dp; }
+#panel.tight #sview { position: absolute; right: 0; top: 18dp; margin-top: 0; }
+#panel.tight .tno, #panel.tight #h_game, #panel.tight #p_bigno { display: none; }
+#panel.tight .tab { font-size: 21dp; padding: 0 10dp; }
 
 scrollbarvertical { width: 4dp; margin-right: 0; }
 scrollbarvertical slidertrack { width: 4dp; }
 scrollbarvertical sliderbar { width: 4dp; min-height: 30dp; }
-
-/* ---- Quick bar: a 56 dp strip across the top, the tabs as tracks ---- */
-#bar {
-    position: absolute; left: 0; top: 0; width: 100%; height: 56dp;
-    box-sizing: border-box;
-    padding: 0 40dp;
-    display: none;
-}
-#bar.shown { display: block; }
-@keyframes bar-in {
-    from { opacity: 0; transform: translateY(-56dp); }
-    to   { opacity: 1; transform: translateY(0dp); }
-}
-@keyframes bar-out {
-    from { opacity: 1; transform: translateY(0dp); }
-    to   { opacity: 0; transform: translateY(-56dp); }
-}
-#bar.open { animation: 0.16s quintic-out bar-in; }
-#bar.shown.closing { animation: 0.12s quadratic-in bar-out; }
-#bar_line { position: absolute; left: 0; right: 0; bottom: 0; height: 3dp; }
-#bar_tabs { position: relative; height: 56dp; }
-#bar_ink { position: absolute; top: 0; height: 53dp; width: 0; left: 0; opacity: 0; transform: translateX(0px); }
-#bar_ink.live { opacity: 1; transition: transform 0.16s quintic-out; }
-.btab {
-    position: relative;
-    display: inline-block;
-    font-family: "Chakra Petch"; font-weight: bold; font-style: italic;
-    font-size: 23dp; letter-spacing: 1dp; text-transform: uppercase;
-    height: 53dp; line-height: 53dp; padding: 0 26dp; margin-right: 6dp;
-}
-.btab .soon { font-family: "IBM Plex Mono"; font-style: normal; font-size: 12dp; letter-spacing: 1dp; margin-left: 8dp; padding: 2dp 6dp; }
-#bar_info { position: absolute; right: 40dp; top: 0; height: 53dp; line-height: 53dp; font-family: "IBM Plex Mono"; font-size: 17dp; }
-#bar_fps { margin-right: 24dp; padding: 4dp 10dp; }
 
 /* ---- FPS counter (VIDEO > Show FPS counter), with every menu closed ---- */
 #fps {
@@ -218,6 +255,20 @@ scrollbarvertical sliderbar { width: 4dp; min-height: 30dp; }
     display: none;
 }
 #note.shown { display: block; animation: 0.2s cubic-out fade-in; }
+/* Re:Fine's entry on the game's options screen (options_watch): a slanted tag at the top right, as the panel's tab ink. */
+#entry {
+    position: absolute; right: 40dp; top: 34dp; height: 46dp;
+    padding: 0 26dp 0 24dp;
+    white-space: nowrap;
+    display: none;
+}
+#entry.shown { display: block; animation: 0.22s cubic-out entry-in; }
+@keyframes entry-in { from { opacity: 0; margin-right: -30dp; } to { opacity: 1; margin-right: 0dp; } }
+#entry .sk { position: absolute; left: 0; top: 0; right: 0; bottom: 0; transform: skewX(-12deg); border-left-width: 4dp; }
+#entry_brand, #entry_txt { position: relative; vertical-align: middle; line-height: 46dp; }
+#entry_brand { font-family: "Dela Gothic One"; font-size: 19dp; margin-right: 16dp; }
+#entry_key { position: relative; margin-right: 12dp; }
+#entry_txt { font-family: "Chakra Petch"; font-weight: bold; font-style: italic; font-size: 19dp; letter-spacing: 1dp; text-transform: uppercase; }
 
 /* ---- Yes / No: a slab from the left at the height of the question ---- */
 #confirm { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; }
@@ -234,6 +285,7 @@ scrollbarvertical sliderbar { width: 4dp; min-height: 30dp; }
     padding: 44dp 60dp 0 120dp;
 }
 #confirm.shown #confirm_box { animation: 0.18s quintic-out pop-in; }
+#confirm.shown.closing #confirm_box { animation: none; }
 #c_accent { position: absolute; left: 0; top: 0; width: 64dp; height: 100%; }
 #confirm_text {
     font-family: "Chakra Petch"; font-weight: bold; font-style: italic;
@@ -280,11 +332,6 @@ scrollbarvertical sliderbar { width: 4dp; min-height: 30dp; }
 #m1 { animation: 0.20s quintic-out l-rise; }
 #m2 { animation: 0.22s quintic-out l-rise; }
 .mitem.focus .mtxt { transform: translateX(14dp); }
-/* Plan 6h S1: whose menu opens (F or F 2nd), shown when both games are set up. LEFT/RIGHT or a click. */
-#l_game { margin-top: 30dp; animation: 0.24s quintic-out l-rise; }
-.gopt { display: inline-block; margin-right: 14dp; padding: 8dp 18dp; border-width: 2dp; font-family: "Chakra Petch"; font-weight: bold;
-        font-size: 22dp; line-height: 28dp; }
-.gopt .gsub { font-family: "IBM Plex Mono"; font-weight: normal; font-size: 15dp; }
 #l_disc { position: absolute; left: 96dp; bottom: 64dp; font-family: "IBM Plex Mono"; font-size: 18dp; line-height: 30dp; animation: 0.22s cubic-out fade-in; }
 #l_disc .btn { display: inline-block; margin-top: 10dp; padding: 4dp 16dp; border-width: 1dp; }
 #l_rver { position: absolute; right: 56dp; bottom: 48dp; padding: 4dp 12dp; font-family: "IBM Plex Mono"; font-size: 17dp; animation: 0.22s cubic-out fade-in; }
@@ -299,7 +346,7 @@ scrollbarvertical sliderbar { width: 4dp; min-height: 30dp; }
 #launcher.launching .mitem.focus { opacity: 1; }
 #launcher.launching .mitem.focus .mtxt { transform: translateX(60dp); transition: transform 0.22s quintic-out; }
 #launcher.launching #l_left { opacity: 0; transition: opacity 0.16s 0.24s quadratic-in; }
-#launcher.launching #l_disc, #launcher.launching #l_game, #launcher.launching #l_rver, #launcher.launching #l_toast { opacity: 0; transition: opacity 0.12s quadratic-in; }
+#launcher.launching #l_disc, #launcher.launching #l_rver, #launcher.launching #l_toast { opacity: 0; transition: opacity 0.12s quadratic-in; }
 #launcher.launching #l_shade { transform: translateX(1500dp) skewX(-12deg); transition: transform 0.5s 0.2s cubic-in; }
 #launcher.launching #l_glow { transform: translateX(1500dp) skewX(-12deg); transition: transform 0.5s 0.2s cubic-in; }
 #launcher.launching #l_black { opacity: 1; transition: opacity 0.3s 0.5s quadratic-in; }

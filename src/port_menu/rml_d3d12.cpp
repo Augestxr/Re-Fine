@@ -26,7 +26,7 @@ const char kShader[] = R"(
 cbuffer C : register(b0) { float4x4 M; float2 T; };
 struct VI { float2 p : POSITION; float4 c : COLOR; float2 uv : TEXCOORD; };
 struct VO { float4 p : SV_Position; float4 c : COLOR; float2 uv : TEXCOORD; };
-VO vs(VI i) { VO o; o.p = mul(M, float4(i.p + T, 0, 1)); o.c = i.c; o.uv = i.uv; return o; }
+VO vs(VI i) { VO o; o.p = mul(M, float4(i.p + T, 0, 1)); o.p.z = 0; o.c = i.c; o.uv = i.uv; return o; }
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
 float4 ps(VO i) : SV_Target { return i.c * tex.Sample(smp, i.uv); }
@@ -390,11 +390,92 @@ void RmlD3D12::ReleaseShader(Rml::CompiledShaderHandle shader) { delete (GradSha
 // A picture's pixels, RGBA8 with premultiplied alpha (what RmlUi wants), or null. Free with rml_free_image.
 // Only "disc:<file>" (from PS3_GAME next to the game's files) in the game; a plain file path in the installer
 // (no disc there). A missing picture is said and gives null: the caller keeps its fallback colours, nothing is faked.
-unsigned char* rml_load_image_premul(const Rml::String& source, int* w_out, int* h_out)
+// "gen:glass:W:H:R:TOP:BOTTOM:BORDER:BW:GLOSS" (ui/sysui.rcss): a rounded pane of glass made here, our own art. W x H
+// pixels, corner radius R, a fill from TOP to BOTTOM and a BW-pixel BORDER (colours RRGGBBAA), a white sheen on its upper
+// half of alpha GLOSS (0-255). Its edge is anti-aliased inside the picture, 2 pixels in from the sides, so that a card
+// tilted in 3D, which this renderer draws without anti-aliasing, keeps a smooth outline from the texture filtering.
+static unsigned char* gen_glass(const Rml::String& spec, int* w_out, int* h_out)
 {
+    int w = 0, h = 0, r = 0, bw = 0, gloss = 0;
+    unsigned top = 0, bot = 0, bord = 0;
+    if (sscanf(spec.c_str(), "glass:%d:%d:%d:%x:%x:%x:%d:%d", &w, &h, &r, &top, &bot, &bord, &bw, &gloss) != 8 ||
+        w < 8 || h < 8 || w > 4096 || h > 4096) return nullptr;
+    auto ch = [](unsigned c, int k) { return (float)((c >> (24 - 8 * k)) & 0xFF) / 255.0f; };
+    unsigned char* px = (unsigned char*)malloc((size_t)w * h * 4);
+    if (!px) return nullptr;
+    const float m = 2.0f, hx = (w - 2 * m) * 0.5f, hy = (h - 2 * m) * 0.5f, rr = (float)r;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            // signed distance to the rounded rectangle (negative inside)
+            const float qx = fabsf(x + 0.5f - w * 0.5f) - (hx - rr), qy = fabsf(y + 0.5f - h * 0.5f) - (hy - rr);
+            const float ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+            const float dist = sqrtf(ox * ox + oy * oy) + (qx > qy ? (qx < 0 ? qx : 0) : (qy < 0 ? qy : 0)) - rr;
+            float cover = 0.5f - dist; cover = cover < 0 ? 0 : cover > 1 ? 1 : cover;
+            const float t = (float)y / (float)(h - 1);
+            float c[4];
+            for (int k = 0; k < 4; k++) c[k] = ch(top, k) + (ch(bot, k) - ch(top, k)) * t;
+            // the sheen: white over the upper half, fading down
+            const float g = (gloss / 255.0f) * (t < 0.45f ? 1.0f - t / 0.45f : 0.0f);
+            for (int k = 0; k < 3; k++) c[k] = c[k] * (1 - g) + g;
+            c[3] = c[3] + g * (1 - c[3]);
+            // the border: bw pixels inside the edge, blended by distance
+            float b = (-dist - bw + 0.5f); b = b < 0 ? 0 : b > 1 ? 1 : b;   // 0 on the border, 1 inside it
+            if (bw > 0) for (int k = 0; k < 4; k++) c[k] = ch(bord, k) + (c[k] - ch(bord, k)) * b;
+            unsigned char* o = px + ((size_t)y * w + x) * 4;
+            for (int k = 0; k < 3; k++) o[k] = (unsigned char)(c[k] * 255.0f + 0.5f);
+            o[3] = (unsigned char)(c[3] * cover * 255.0f + 0.5f);
+        }
+    *w_out = w; *h_out = h;
+    return px;
+}
+
+static unsigned char* load_image_premul_raw(const Rml::String& source, int* w_out, int* h_out)
+{
+    if (source.compare(0, 4, "gen:") == 0) {   // made here, straight alpha: premultiplied below with the rest
+        int gw = 0, gh = 0;
+        unsigned char* g = gen_glass(source.substr(4), &gw, &gh);
+        if (!g) { Rml::Log::Message(Rml::Log::LT_WARNING, "menu: bad generated picture (%s)", source.c_str()); return nullptr; }
+        for (size_t i = 0; i < (size_t)gw * gh; i++) {
+            const unsigned al = g[i * 4 + 3];
+            for (int k = 0; k < 3; k++) g[i * 4 + k] = (unsigned char)(g[i * 4 + k] * al / 255);
+        }
+        *w_out = gw; *h_out = gh;
+        return g;
+    }
     int w = 0, h = 0, n = 0;
     unsigned char* px = nullptr;
-    if (!ppu_vfs_root) {
+    bool flip = false, pad = false;
+    if (source.compare(0, 3, "ui:") == 0) {
+        // A picture next to the game, in ui\icons (the button icons of the save data list: docs/diseno_sysui.md).
+        // A bare file name only.
+        const std::string name = source.substr(3);
+        if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name.find("..") != std::string::npos) {
+            Rml::Log::Message(Rml::Log::LT_WARNING, "menu: picture name not allowed (%s)", name.c_str());
+            return nullptr;
+        }
+        char exe[1024] = "";
+        GetModuleFileNameA(nullptr, exe, sizeof exe);
+        std::string path = exe;
+        path = path.substr(0, path.find_last_of('\\') + 1) + "ui\\icons\\" + name;
+        px = stbi_load(path.c_str(), &w, &h, &n, 4);
+        if (!px) { Rml::Log::Message(Rml::Log::LT_INFO, "menu: %s not found", path.c_str()); return nullptr; }
+    } else if (source.compare(0, 5, "save:") == 0) {
+        // A save's own icon (ui/sysui.rml, the port's save data list): a host path that sysui's list gives, inside
+        // the user's save data and nothing else. "#flipy" at the end: upside down, for its reflection (an element
+        // with a transform cannot be clipped by this renderer, a plain one can).
+        std::string path = source.substr(5);
+        if (path.size() > 6 && path.compare(path.size() - 6, 6, "#flipy") == 0) { path.resize(path.size() - 6); flip = true; }
+        // "#pad": 2 clear pixels round it, so that its edge stays smooth when the card holding it is tilted.
+        if (path.size() > 4 && path.compare(path.size() - 4, 4, "#pad") == 0) { path.resize(path.size() - 4); pad = true; }
+        std::string low = path;
+        for (char& c : low) c = (char)((c >= 'A' && c <= 'Z') ? c + 32 : (c == '\\' ? '/' : c));
+        if (low.find("/savedata/") == std::string::npos || low.size() < 10 || low.compare(low.size() - 9, 9, "icon0.png") != 0) {
+            Rml::Log::Message(Rml::Log::LT_WARNING, "menu: save picture outside the save data (%s)", path.c_str());
+            return nullptr;
+        }
+        px = stbi_load(path.c_str(), &w, &h, &n, 4);
+        if (!px) { Rml::Log::Message(Rml::Log::LT_INFO, "menu: %s not found", path.c_str()); return nullptr; }
+    } else if (!ppu_vfs_root) {
         px = stbi_load(source.c_str(), &w, &h, &n, 4);
         if (!px) { Rml::Log::Message(Rml::Log::LT_INFO, "image %s not found", source.c_str()); return nullptr; }
     } else {
@@ -413,6 +494,18 @@ unsigned char* rml_load_image_premul(const Rml::String& source, int* w_out, int*
         }
         if (!px) { Rml::Log::Message(Rml::Log::LT_INFO, "menu: %s not found on the disc folder", name.c_str()); return nullptr; }
     }
+    if (pad) {
+        const int pw = w + 4, ph = h + 4;
+        unsigned char* q = (unsigned char*)calloc((size_t)pw * ph * 4, 1);
+        if (q) {
+            for (int y = 0; y < h; y++) memcpy(q + ((size_t)(y + 2) * pw + 2) * 4, px + (size_t)y * w * 4, (size_t)w * 4);
+            stbi_image_free(px);
+            px = q; w = pw; h = ph;
+        }
+    }
+    if (flip)
+        for (int y = 0; y < h / 2; y++)
+            for (int x = 0; x < w * 4; x++) std::swap(px[(size_t)y * w * 4 + x], px[(size_t)(h - 1 - y) * w * 4 + x]);
     for (size_t i = 0; i < (size_t)w * h; i++) {
         const unsigned a = px[i * 4 + 3];
         px[i * 4 + 0] = (unsigned char)(px[i * 4 + 0] * a / 255);
@@ -423,6 +516,48 @@ unsigned char* rml_load_image_premul(const Rml::String& source, int* w_out, int*
     return px;
 }
 void rml_free_image(unsigned char* px) { stbi_image_free(px); }
+
+// "#w=N" at the end of any source: the picture made N pixels wide (height in proportion) with an area filter, on the
+// premultiplied pixels. Drawn smaller than it is, a picture is only point-sampled between mip levels this renderer does
+// not have, and thin shapes broke up (the author, 2026-11-23: the button icons of the save list looked deformed); the
+// screen asks for the size it draws at.
+unsigned char* rml_load_image_premul(const Rml::String& source, int* w_out, int* h_out)
+{
+    Rml::String src = source;
+    int want = 0;
+    const size_t at = src.find("#w=");
+    if (at != Rml::String::npos) {
+        want = atoi(src.c_str() + at + 3);
+        size_t end = src.find('#', at + 1);
+        src.erase(at, end == Rml::String::npos ? Rml::String::npos : end - at);
+    }
+    int w = 0, h = 0;
+    unsigned char* px = load_image_premul_raw(src, &w, &h);
+    if (!px || want <= 0 || want >= w) { *w_out = w; *h_out = h; return px; }
+    const int nw = want, nh = (int)((double)h * want / w + 0.5) < 1 ? 1 : (int)((double)h * want / w + 0.5);
+    unsigned char* q = (unsigned char*)malloc((size_t)nw * nh * 4);
+    if (!q) { *w_out = w; *h_out = h; return px; }
+    const double sx = (double)w / nw, sy = (double)h / nh;
+    for (int y = 0; y < nh; y++)
+        for (int x = 0; x < nw; x++) {
+            const double x0 = x * sx, x1 = x0 + sx, y0 = y * sy, y1 = y0 + sy;
+            double acc[4] = {0, 0, 0, 0}, area = 0;
+            for (int yy = (int)y0; yy < (int)ceil(y1) && yy < h; yy++) {
+                const double wy = (yy + 1 < y1 ? yy + 1 : y1) - (yy > y0 ? yy : y0);
+                for (int xx = (int)x0; xx < (int)ceil(x1) && xx < w; xx++) {
+                    const double wx = (xx + 1 < x1 ? xx + 1 : x1) - (xx > x0 ? xx : x0), k = wx * wy;
+                    const unsigned char* p = px + ((size_t)yy * w + xx) * 4;
+                    for (int c = 0; c < 4; c++) acc[c] += p[c] * k;
+                    area += k;
+                }
+            }
+            unsigned char* o = q + ((size_t)y * nw + x) * 4;
+            for (int c = 0; c < 4; c++) o[c] = (unsigned char)(area > 0 ? acc[c] / area + 0.5 : 0);
+        }
+    rml_free_image(px);
+    *w_out = nw; *h_out = nh;
+    return q;
+}
 
 Rml::TextureHandle RmlD3D12::LoadTexture(Rml::Vector2i& dim, const Rml::String& source)
 {

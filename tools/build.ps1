@@ -9,12 +9,16 @@ param(
     [int]$Jobs = 0,
     [switch]$Full,       # salida completa (antes era lo normal); tambien con -Verbose
     [switch]$InlineMem,  # REFINE_INLINE_MEM=ON: la build final y sus medidas (docs/decisions.md, 6.0.3)
-    [string]$BuildDir = 'build'   # otra carpeta (p. ej. build_fast con -InlineMem) para no rehacer la de desarrollo al cambiar de modo
+    [string]$BuildDir = '',       # otra carpeta (p. ej. build_fast con -InlineMem) para no rehacer la de desarrollo al cambiar de modo
+    [string]$March = ''           # CPU minima, p. ej. btver2 (Jaguar, la de PS4): comprueba que el codigo no pide mas (docs/ps4.md); carpeta nueva
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+if (-not $BuildDir) { $BuildDir = 'build' }
 $build = Join-Path $root $BuildDir
+$work = Join-Path $root 'work'
+$recompDir = "$work\recompiled"; $spuDir = "$work\spu"
 
 # Entorno de MSVC (cabeceras, librerias, SDK) desde la instalacion de VS mas reciente.
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -34,8 +38,9 @@ $env:Path = ($extra -join ';') + ';' + $env:Path
 
 cmake -S $root -B $build -G Ninja "-DCMAKE_BUILD_TYPE=$Config" `
     -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-    "-DRECOMP_DIR=$root\work\recompiled" "-DSPU_DIR=$root\work\spu" `
-    "-DREFINE_INLINE_MEM=$(if ($InlineMem) { 'ON' } else { 'OFF' })" "-DREFINE_SPU_ARCH=-msse4.1"
+    "-DRECOMP_DIR=$recompDir" "-DSPU_DIR=$spuDir" `
+    "-DREFINE_INLINE_MEM=$(if ($InlineMem) { 'ON' } else { 'OFF' })" "-DREFINE_SPU_ARCH=-msse4.1" `
+    $(if ($March) { "-DCMAKE_C_FLAGS_INIT=/clang:-march=$March"; "-DCMAKE_CXX_FLAGS_INIT=/clang:-march=$March" })
 if ($LASTEXITCODE -ne 0) { throw "cmake (configurar) fallo: exit $LASTEXITCODE" }
 
 $jobArgs = @()

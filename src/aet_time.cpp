@@ -223,3 +223,4 @@ extern "C" void aet_log(void)
 {
     fprintf(stderr, "[aet-keys] objects known %u, copies %u, others %u, curves bent %u%c", g_kst.known, g_kst.copies, g_kst.unknown, g_kst.bent, 10);
 }
+

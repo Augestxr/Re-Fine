@@ -1,0 +1,80 @@
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -1856,8 +1856,76 @@ static void hle_cellSaveDataEnableOverlay(ppu_context* ctx)
+     s_savedata_overlay = (s32)ctx->gpr[3] != 0;
+ }
+ 
++/* cellSaveDataGetListItem(dirName, CellSaveDataDirStat* dir, CellSaveDataSystemFileParam* sysFileParam, u32* bind,
++ * s32* sizeKB): what the system knows of one save, without opening it. Project DIVA F 2nd asks it of its system data
++ * after "New Game" (run f2nd_r09: "UNRESOLVED NID 0x04C06FC2" in thr_load). Behaviour checked against RPCS3's: no
++ * such save is CELL_SAVEDATA_ERROR_NODATA; otherwise title, subtitle, detail and list parameter from its PARAM.SFO,
++ * the folder's times and name, bind 0, and the size as the sum of its files each rounded up to 1 KB. Every pointer may
++ * be NULL. Guest structures, big-endian: the dir stat is atime, mtime, ctime (s64) and dirName[32]; the file param is
++ * title[128], subTitle[128], detail[1024], attribute, reserved2[4], listParam[8]. */
++static void guest_put_str(uint32_t ea, const char* s, size_t cap)
++{
++    const size_t n = strnlen(s, cap - 1);
++    memcpy(vm_base + ea, s, n);
++    ((char*)vm_base)[ea + n] = 0;
++}
++static void hle_cellSaveDataGetListItem(ppu_context* ctx)
++{
++    const uint32_t name_ea = (uint32_t)ctx->gpr[3], dir_ea = (uint32_t)ctx->gpr[4], par_ea = (uint32_t)ctx->gpr[5];
++    const uint32_t bind_ea = (uint32_t)ctx->gpr[6], size_ea = (uint32_t)ctx->gpr[7];
++    if (!name_ea) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_SAVEDATA_ERROR_PARAM; return; }
++    char dirName[CELL_SAVEDATA_DIRNAME_SIZE];
++    guest_copy_str(dirName, sizeof dirName, name_ea);
++    char save_path[1024];
++    build_save_path(save_path, sizeof save_path, dirName);
++    if (!dir_has_save(save_path)) {
++        printf("[cellSaveData] GetListItem('%s'): no such save\n", dirName);
++        ctx->gpr[3] = (uint64_t)(int64_t)CELL_SAVEDATA_ERROR_NODATA;
++        return;
++    }
++    if (par_ea) {
++        CellSaveDataSystemFileParam* p = calloc(1, sizeof *p);
++        if (!p) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_SAVEDATA_ERROR_INTERNAL; return; }
++        read_param_sfo(save_path, p);
++        guest_put_str(par_ea + 0, p->title, CELL_SAVEDATA_SYSP_TITLE_SIZE);
++        guest_put_str(par_ea + 128, p->subTitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE);
++        guest_put_str(par_ea + 256, p->detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE);
++        guest_put_str(par_ea + 1288, p->listParam, CELL_SAVEDATA_SYSP_LPARAM_SIZE);
++        free(p);
++    }
++    if (dir_ea) {
++        HOST_STAT_T st;
++        if (HOST_STAT(save_path, &st) != 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_SAVEDATA_ERROR_INTERNAL; return; }
++        vm_write64(dir_ea + 0, (uint64_t)(int64_t)st.st_atime);
++        vm_write64(dir_ea + 8, (uint64_t)(int64_t)st.st_mtime);
++        vm_write64(dir_ea + 16, (uint64_t)(int64_t)st.st_ctime);
++        guest_put_str(dir_ea + 24, dirName, CELL_SAVEDATA_DIRNAME_SIZE);
++    }
++    if (size_ea) {
++        u64 kb = 0;
++#ifdef _WIN32
++        char search[1100];
++        snprintf(search, sizeof search, "%s\\*", save_path);
++        WIN32_FIND_DATAA fd;
++        HANDLE h = FindFirstFileA(search, &fd);
++        if (h != INVALID_HANDLE_VALUE) {
++            do {
++                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++                    kb += ((((u64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow) + 1023) / 1024;
++            } while (FindNextFileA(h, &fd));
++            FindClose(h);
++        }
++#endif
++        vm_write32(size_ea, (uint32_t)kb);
++    }
++    if (bind_ea) vm_write32(bind_ea, 0);
++    printf("[cellSaveData] GetListItem('%s'): found\n", dirName);
++    ctx->gpr[3] = CELL_OK;
++}
++
+ void cellSaveData_register_ctx_handlers(void)
+ {
++    ps3_hle_register_ctx(0x04C06FC2u, "cellSaveDataGetListItem", hle_cellSaveDataGetListItem);
+     extern void hle_cellMsgDialogOpenErrorCode(ppu_context* ctx);   /* cellMsgDialog.c */
+     ps3_hle_register_ctx(0x3E22CB4Bu, "cellMsgDialogOpenErrorCode",
+                          hle_cellMsgDialogOpenErrorCode);

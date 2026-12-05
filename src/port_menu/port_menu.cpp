@@ -1,7 +1,6 @@
-// Re:Fine 6b+6c, part 2: the port's quick bar and settings panel, RmlUi over the runtime's D3D12 backend.
+// Re:Fine 6b+6c, part 2: the port's settings panel (F1), RmlUi over the runtime's D3D12 or Vulkan backend.
 //
-// Our own structure and styles (ui/*.rml, *.rcss), after the layout ideas described in docs/plan_f_f2nd.md;
-// nothing of Dusklight's files is used. Colours of F's Miku teal in ui/theme.rcss.
+// Our own structure and styles (ui/*.rml, *.rcss); nothing of Dusklight's files is used. Colours of F's Miku teal in ui/theme.rcss.
 //
 // Threads:
 //   boot thread    Rml::Initialise, fonts, the document and a dry render (glyphs and geometry), and the
@@ -12,13 +11,14 @@
 //                  g_port_overlay_pad holds the pad while anything is open (keyboard and controllers
 //                  alike: cellPad merges both) and collects the presses.
 //   render thread  everything else of RmlUi, in g_port_overlay_draw, once per presented frame, only while
-//                  something is shown (bar, panel, or the FPS counter if it is on).
+//                  something is shown (the panel, or the FPS counter if it is on).
 // With everything closed and the FPS counter off, the runtime does not call the draw hook at all.
 #include "port_menu.h"
 #include "rml_d3d12.h"
 #include "rml_vk.h"
 #include "discord.h"
 #include "extras.h"
+#include "sysui_skin.h"
 #include "../mods.h"
 #include <deque>
 
@@ -45,6 +45,7 @@
 extern "C" uint8_t* vm_base;
 extern "C" void ps3_host_quit(const char* why);   // cellSysutil.c: REQUEST_EXITGAME, waits for the save
 extern "C" int ps3_savedata_busy(void);           // cellSaveData.c
+extern "C" int pad_last_device(void);           // cellPad.c (0200): PAD_DEV_* of port_overlay.h, -1 before anything
 
 #ifndef REFINE_VERSION
 #define REFINE_VERSION "1.0.0-rc1"
@@ -60,9 +61,10 @@ enum : uint32_t {
     PAD_LEFT = 1u << 7, PAD_L1 = 1u << 10, PAD_R1 = 1u << 11, PAD_TRIANGLE = 1u << 12, PAD_CIRCLE = 1u << 13,
     PAD_CROSS = 1u << 14, PAD_SQUARE = 1u << 15,
 };
+// The game's addresses (BLUS31319).
 constexpr uint32_t kGameSongClock = 0x12CBE48;   // f32, seconds of song (STATUS 6d, screen_census)
 constexpr uint32_t kGameSpeed = 0xC22F50;        // f32, 0 while the game is stopped (pause menu, loading)
-constexpr double kSelectHold = 0.5;              // long SELECT for the bar (F may read a short one)
+constexpr double kSelectHold = 0.5;              // long SELECT for the menu (F may read a short one)
 constexpr double kRepeatDelay = 0.40, kRepeatStep = 0.075;
 
 double now_s()
@@ -186,8 +188,16 @@ bool ini_write(const std::string& key, const std::string& value, const char* sec
 // The settings. A row that does nothing yet is `soon`: shown greyed with "Coming soon", never live.
 // ---------------------------------------------------------------------------------------------------
 enum Kind { CHOICE, TOGGLE, BUTTON, INFO, BIND };   // BIND: a key or controller binding (6f p1)
-enum Tab { T_VIDEO, T_AUDIO, T_INPUT, T_GAMEPLAY, T_INTERFACE, T_DATA, T_MODS, T_COUNT };
-const char* const kTabKeys[T_COUNT] = {"video", "audio", "input", "gameplay", "interface", "data", "mods"};
+enum Tab { T_QUICK, T_VIDEO, T_AUDIO, T_INPUT, T_GAMEPLAY, T_INTERFACE, T_DATA, T_MODS, T_COUNT };
+const char* const kTabKeys[T_COUNT] = {"quick", "video", "audio", "input", "gameplay", "interface", "data", "mods"};
+// A tab by its name (kTabKeys) or its number, for the diagnostics (PORT_MENU_PANEL, PORT_MENU_TABS). -1: none.
+int tab_by_name(const char* n)
+{
+    if (!n || !*n) return -1;
+    if (isdigit((unsigned char)*n)) { const int t = atoi(n); return t >= 0 && t < T_COUNT ? t : -1; }
+    for (int t = 0; t < T_COUNT; t++) if (!_stricmp(n, kTabKeys[t])) return t;
+    return -1;
+}
 
 struct Row {
     int tab; const char* sect; const char* id; Kind kind; const char* ini;
@@ -199,6 +209,7 @@ struct Row {
     int act = -1;                            // BIND rows: PORT_BIND_*
     bool pad = false;                        // BIND rows: controller (else keyboard)
     std::string title, desc;                 // set: shown instead of row.<id> / desc.<id> (a mod's own text)
+    int twin = -1;                           // QUICK rows: the row in its own tab that this one shows (same id and key)
 };
 std::vector<Row> g_rows;
 // Mods (6e, src/mods.h): what mods\ held at boot. A mod's row id and refine.ini key are "mod.<folder>",
@@ -259,7 +270,7 @@ const char* const kSrc[SRC_COUNT_][2] = {
     {"leftpaddle1", "Paddle L1"}, {"rightpaddle2", "Paddle R2"}, {"leftpaddle2", "Paddle L2"}, {"touchpad", "Touchpad"},
     {"misc2", "Misc 2"}, {"misc3", "Misc 3"}, {"misc4", "Misc 4"}, {"misc5", "Misc 5"}, {"misc6", "Misc 6"},
     {"lefttrigger", "L2 / LT"}, {"righttrigger", "R2 / RT"}};
-// Never bound: Guide (the system's) and the touchpad (the quick bar, 0159).
+// Never bound: Guide (the system's) and the touchpad (it opens the menu, 0159).
 constexpr unsigned kSrcReserved = (1u << SRC_GUIDE) | (1u << SRC_TOUCHPAD);
 
 int g_kb[PORT_BIND_COUNT][PORT_BIND_KEYS];
@@ -414,51 +425,12 @@ void audio_rows_fill()
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Plan 6h S1: the second game. refine.ini f2nd_folder = the user's Project DIVA F 2nd disc folder (the one
-// with PS3_GAME); menu_game = f | f2nd, whose menu opens. F 2nd runs in its own exe (two exes, plan_6h.md §1),
-// ReFine-F2nd.exe next to this one, which does not exist yet (P3): until it does, "f2nd" cannot be chosen and
-// the start screen says "port pending". Nothing is read from F 2nd's disc but its PARAM.SFO.
-// ---------------------------------------------------------------------------------------------------
-extern "C" int cellGame_sfo_string(const char* sfo_path, const char* key, char* out, int out_size);   // 0194
 extern "C" const char* cellGame_title_id_str(void);
 extern "C" const char* cellGame_app_ver_str(void);
-struct OtherGame {
-    std::string folder, title_id, status;   // status: what the menu shows next to the folder
-    bool disc = false;                       // the folder holds an F 2nd disc
-    bool runnable = false;                   // ... and ReFine-F2nd.exe is installed
-};
-OtherGame g_f2nd;
-// BLES02029 (Europe) is the disc seen here. ASSUMPTION: BLUS31446 (America) and BLJM61079 (Japan) are the
-// other discs' IDs (PS3 catalogue); untested.
-const char* const kF2ndIds[] = {"BLES02029", "BLUS31446", "BLJM61079"};
-
-std::string f2nd_exe() { return g_dir + "ReFine-F2nd.exe"; }
-
-void f2nd_probe()
-{
-    g_f2nd = OtherGame{};
-    g_f2nd.folder = g_ini.count("f2nd_folder") ? g_ini["f2nd_folder"] : "";
-    if (g_f2nd.folder.empty()) { g_f2nd.status = tr("games.not_set"); return; }
-    char id[64] = "";
-    bool sfo = false;
-    for (const char* sub : {"\\PS3_GAME\\PARAM.SFO", "\\PARAM.SFO"})
-        if (cellGame_sfo_string((g_f2nd.folder + sub).c_str(), "TITLE_ID", id, sizeof id) == 0) { sfo = true; break; }
-    g_f2nd.title_id = id;
-    for (const char* k : kF2ndIds) if (!strcmp(id, k)) g_f2nd.disc = true;
-    g_f2nd.runnable = g_f2nd.disc && GetFileAttributesA(f2nd_exe().c_str()) != INVALID_FILE_ATTRIBUTES;
-    g_f2nd.status = !sfo ? tr("games.no_sfo") : !g_f2nd.disc ? std::string(id) + " " + tr("games.not_f2nd")
-                  : std::string(id) + " " + tr(g_f2nd.runnable ? "games.ready" : "games.found");
-    fprintf(stderr, "[launcher] games: F %s; F 2nd folder '%s': %s (disc %s, exe %s)\n", cellGame_title_id_str(),
-            g_f2nd.folder.c_str(), g_f2nd.status.c_str(), g_f2nd.disc ? "yes" : "no", g_f2nd.runnable ? "yes" : "no");
-}
-
-// The folder row: the status in the row (a long path would run over the label), the path in its description.
-void f2nd_rows_fill()
-{
-    Row& r = row("f2nd_folder");
-    r.info = g_f2nd.status;
-    r.desc = g_f2nd.folder.empty() ? "" : tr("desc.f2nd_folder") + " " + tr("games.folder") + " " + g_f2nd.folder;
-}
+extern "C" int hold_sound_config(int on, const char* id, int volume);   // src/hold_sound.cpp
+extern "C" void hold_sound_poll(void);
+extern "C" int hold_sound_take_missing(void);
+extern "C" int hold_sound_unavailable(void);
 
 void build_rows(int render_height, int fps_target)
 {
@@ -494,6 +466,14 @@ void build_rows(int render_height, int fps_target)
     add(T_AUDIO, "output", "master_volume", CHOICE, "master_volume", vol, vol_l, -1, false, false);   // 100 % by default
     add(T_AUDIO, "output", "audio_device", CHOICE, "audio_device", {}, {}, -1, false, false);   // filled by audio_rows_fill
     add(T_AUDIO, "output", "mute_background", TOGGLE, "mute_background", offon, offon_l, 0, false, false);
+    {   // src/hold_sound.cpp: new, on by default (the original is off); sounds of F's own disc
+        const bool soon = hold_sound_unavailable() != 0;
+        add(T_AUDIO, "hold", "hold_sound", TOGGLE, "hold_sound", onoff, onoff_l, 1, false, soon);
+        std::vector<std::string> hv = {"cymbal"}, hl = {"#val.hold_cymbal"};   // the default: the one F 2nd plays
+        for (int b = 1; b <= 9; b++) { hv.push_back("button" + std::to_string(b)); hl.push_back("Button " + std::to_string(b)); }
+        add(T_AUDIO, "hold", "hold_sound_type", CHOICE, "hold_sound_type", hv, hl, -1, false, soon);
+        add(T_AUDIO, "hold", "hold_volume", CHOICE, "hold_volume", {"25", "50", "75", "100"}, {"25 %", "50 %", "75 %", "100 %"}, -1, false, soon);
+    }
     add(T_AUDIO, "output", "audio_offset", INFO, nullptr, {}, {}, -1, false, true);
 
     add(T_INPUT, "controller", "controller", INFO, nullptr, {}, {}, -1, false, false);
@@ -540,11 +520,6 @@ void build_rows(int render_height, int fps_target)
     add(T_INTERFACE, "general", "menu_scale", CHOICE, "menu_scale", sc, sc_l, -1, false, false);
     // the author 2026-11-11: optional and ON by default (a choice of his, not the PS3's: no "original").
     add(T_INTERFACE, "general", "discord", TOGGLE, "discord", onoff, onoff_l, -1, false, false);
-    // Plan 6h S1: the second game. "menu_game" is greyed ("Coming soon") until F 2nd's exe is installed.
-    f2nd_probe();
-    add(T_INTERFACE, "games", "menu_game", CHOICE, "menu_game", {"f", "f2nd"}, {"Project DIVA F", "Project DIVA F 2nd"}, -1, true, !g_f2nd.runnable);
-    add(T_INTERFACE, "games", "f2nd_folder", INFO, nullptr, {}, {}, -1, false, false);
-    add(T_INTERFACE, "games", "choose_f2nd", BUTTON, nullptr, {}, {}, -1, false, false);
 
     add(T_DATA, "savedata", "data_folder", INFO, nullptr, {}, {}, -1, false, false);
     add(T_DATA, "savedata", "open_folder", BUTTON, nullptr, {}, {}, -1, false, false);
@@ -588,14 +563,28 @@ void build_rows(int render_height, int fps_target)
         if (at < 0 && !v.empty() && !strcmp(r.id, "fps_target")) {      // a rate outside the list (30-1000)
             r.vals.insert(r.vals.end() - 1, v); r.labels.insert(r.labels.end() - 1, v + " FPS"); at = (int)r.vals.size() - 2;
         }
-        r.cur = r.boot = at >= 0 ? at : !strcmp(r.id, "mouse_menus") ? 0 : r.orig >= 0 ? r.orig : !strcmp(r.id, "menu_scale") ? 1 : !strcmp(r.id, "master_volume") ? 10 : 0;
+        r.cur = r.boot = at >= 0 ? at : !strcmp(r.id, "mouse_menus") || !strcmp(r.id, "hold_sound") ? 0 : !strcmp(r.id, "hold_volume") ? 3 : r.orig >= 0 ? r.orig : !strcmp(r.id, "menu_scale") ? 1 : !strcmp(r.id, "master_volume") ? 10 : 0;
     }
     audio_rows_fill();
     row("data_folder").info = narrow(g_data_dir);
     row("mods_folder").info = mods_dir(g_dir);
-    f2nd_rows_fill();
-    if (!g_f2nd.runnable) row("menu_game").cur = row("menu_game").boot = 0;   // F 2nd cannot open: the row shows F
     if (find_row("mods_none") >= 0) row("mods_none").info = "-";
+    // QUICK (SETLIST 2, the author 2026-12-03): the settings changed most, in the first tab, which the game's own options
+    // screen also opens (options_watch). Each is a twin of its row in its own tab: the same id and refine.ini key,
+    // changed through that row (change, activate) and drawn again with it (refresh_row), so the two never differ.
+    // A setting the port does not have yet ("Coming soon") is left out.
+    static const struct { const char* id; const char* sect; } kQuick[] = {
+        {"fps_target", "quick_picture"}, {"render_height", "quick_picture"},
+        {"display_mode", "quick_picture"}, {"show_fps", "quick_picture"}, {"master_volume", "quick_sound"},
+        {"hold_sound", "quick_sound"}, {"judge_offset", "quick_play"}, {"timing_display", "quick_play"},
+        {"skip_intro", "quick_play"}};
+    for (const auto& q : kQuick) {
+        const int o = find_row(q.id);
+        if (o < 0 || g_rows[o].soon) continue;
+        Row t = g_rows[o];
+        t.tab = T_QUICK; t.sect = q.sect; t.twin = o;
+        g_rows.push_back(std::move(t));
+    }
 }
 
 // The mods that are ON in refine.ini, in g_mods' order (priority, then folder): the first one with a file wins.
@@ -617,6 +606,8 @@ HANDLE s_ready_event, s_device_event;
 ID3D12Device* s_device; uint32_t s_rtv_format, s_frame_count;
 volatile long s_gpu_ready;            // the pipeline was built on the boot thread
 volatile long s_toggle;               // F1, touchpad or long SELECT, not yet seen by the render thread
+volatile long s_opt_up;               // the game's options screen is up (options_watch, guest thread)
+volatile long s_open_quick;           // the entry's button there: the menu on QUICK (draw, render thread)
 volatile long s_edges;                // pad buttons newly pressed since the render thread looked
 volatile long s_last[4];              // last mask per port (edges and auto-repeat)
 volatile long s_closing;              // closed: the gate waits for every button to be up
@@ -669,18 +660,22 @@ bool g_gpu_ok, g_gpu_failed;
 Rml::Context* g_ctx;
 Rml::ElementDocument* g_doc;
 
-enum Mode { M_CLOSED, M_BAR, M_PANEL, M_CONFIRM, M_LAUNCHER };
+enum Mode { M_CLOSED, M_PANEL, M_CONFIRM, M_LAUNCHER };
 enum Confirm { C_QUIT, C_RESTART, C_BEST };
 Mode g_mode = M_CLOSED;
 Confirm g_confirm;
-int g_bar_sel, g_tab, g_sel = -1, g_conf_sel;   // g_sel: index in g_rows of the row with focus
+int g_tab, g_sel = -1, g_conf_sel;   // g_sel: index in g_rows of the row with focus
+int g_tab_row[T_COUNT] = {-1, -1, -1, -1, -1, -1, -1, -1};   // the row each tab had last: going back to a tab finds it there
+static_assert(T_COUNT == 8, "g_tab_row's start");
+int g_glyph_dev = -2;                // the controller kind the help was written for (refresh_glyphs)
+volatile long s_key_req;             // window thread: 1/2 tab back/on, 3/4 first/last row (keys the menu has no binding for)
 bool g_show_fps, g_quitting;
 // 6g: options that are the port's own, all off by default.
 bool g_skip_intro, g_shot_key, g_mute_bg, g_timing;
 volatile long s_active = 1;            // the window is in front (WM_ACTIVATEAPP)
 volatile long s_tm_seq;                // a note was judged: the next three are its own (guest thread writes, draw reads)
 volatile double g_tm_ms, g_tm_avg, g_tm_until;
-volatile long s_note;                  // a message to show: 1 screenshot saved, 2 screenshot failed
+volatile long s_note;                  // a message to show: 1 screenshot saved, 2 screenshot failed, 3 hold sound missing, 4-6 how to open the menu (PS, Xbox, Nintendo), 7 refine.ini not saved
 double g_note_until, g_shot_test = -1; // PORT_MENU_SHOT=<s>, diagnostic: the screenshot key at that second
 // 6b+6c p3: the start screen (before the game's logos). g_launcher_on from the hook to PLAY.
 bool g_launcher_on, g_launcher_done;
@@ -695,12 +690,8 @@ volatile double g_inject_until;   // render thread sets it, guest thread (watch)
 std::vector<double> g_present_times;
 int g_clock_min = -1;
 
-enum { B_SETTINGS, B_ACHIEVEMENTS, B_SAVES, B_QUIT, B_COUNT };
-const char* const kBarKeys[B_COUNT] = {"settings", "achievements", "saves", "quit"};
-const bool kBarSoon[B_COUNT] = {false, true, true, false};
-
-// Diagnostic only: PORT_MENU_AT=<open s>-<close s> since boot opens the quick bar (and with
-// PORT_MENU_PANEL=<tab> the panel on that tab) for unattended runs. PORT_MENU_TRACE=1 prints the panel's
+// Diagnostic only: PORT_MENU_AT=<open s>-<close s> since boot opens the settings (with PORT_MENU_PANEL=<tab> on that
+// tab, by name or number) for unattended runs. PORT_MENU_TRACE=1 prints the panel's
 // opacity on the frames of the first 0.3 s.
 double g_auto_open = -1, g_auto_close = -1, g_opened_at;
 int g_auto_panel = -1;
@@ -811,7 +802,7 @@ void place_ink(const char* ink_id, Rml::Element* target, bool vertical, Ink& st)
 // ---------------------------------------------------------------------------------------------------
 // Settings applied in place, and the ones read at boot.
 // ---------------------------------------------------------------------------------------------------
-constexpr UINT WM_PORT_DISPLAY = WM_APP + 0x5F1;   // +0 display mode, +1 big window, +2 hide cursor, +3 save the window, +4 restore it
+constexpr UINT WM_PORT_DISPLAY = WM_APP + 0x5F1;   // +0 display mode, +1 big window, +2 hide cursor, +3 save the window, +4 restore it, +5 to the front after a game switch
 extern "C" { extern volatile int g_port_exclusive, g_port_exclusive_state, g_port_gpu_prof; }   // 0167
 
 extern "C" void rsx_d3d12_set_render_height(unsigned h);
@@ -835,7 +826,14 @@ void apply_stick()
 
 void volume_apply()
 {
-    g_port_master_volume = g_mute_bg && !s_active ? 0.0f : (float)atoi(val("master_volume").c_str()) / 100.0f;
+    const bool mute = g_mute_bg && !s_active;
+    g_port_master_volume = mute ? 0.0f : (float)atoi(val("master_volume").c_str()) / 100.0f;
+}
+
+// Hold sound (src/hold_sound.cpp): its three rows go together.
+void hold_apply()
+{
+    hold_sound_config(val("hold_sound") == "on", val("hold_sound_type").c_str(), atoi(val("hold_volume").c_str()));
 }
 
 void apply_live(const Row& r)
@@ -850,6 +848,7 @@ void apply_live(const Row& r)
     else if (!strcmp(r.id, "vibration")) g_port_rumble_off = r.vals[r.cur] == "off";
     else if (!strcmp(r.id, "touch_stars")) g_port_touch_stars = r.vals[r.cur] == "on";
     else if (!strcmp(r.id, "star_vibration")) g_star_vib = r.cur;
+    else if (!strncmp(r.id, "hold_", 5)) hold_apply();
     else if (!strcmp(r.id, "discord")) discord_enable(r.vals[r.cur] == "on");
     else if (!strcmp(r.id, "audio_device")) port_audio_set_device(r.vals[r.cur].c_str());
     else if (!strcmp(r.id, "show_fps")) g_show_fps = r.vals[r.cur] == "on";
@@ -942,17 +941,105 @@ void relaunch_at_exit()
     PROCESS_INFORMATION pi;
     std::wstring cmd = g_relaunch;
     if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        // The new window may come to the front (the player pressed in this one, so this process may hand that on;
+        // without it Windows kept the new window behind and the controller, which only counts in front, did nothing).
+        AllowSetForegroundWindow(pi.dwProcessId);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return;
     }
+    // Never leave the player with nothing on screen: say what could not start.
+    const DWORD err = GetLastError();
+    fprintf(stderr, "[launcher] could not start %ls (error %lu)\n", g_relaunch.c_str(), (unsigned long)err);
+    wchar_t msg[1400];
+    _snwprintf(msg, 1400, L"Re:Fine could not start:\n%ls\n\nWindows error %lu.", g_relaunch.c_str(), (unsigned long)err);
+    msg[1399] = 0;
+    MessageBoxW(nullptr, msg, L"Re:Fine", MB_OK | MB_ICONERROR);
+}
+
+// The command line that starts this game again: the process's own.
+std::wstring launch_cmd()
+{
+    return GetCommandLineW();
 }
 
 // ---------------------------------------------------------------------------------------------------
 // The document.
 // ---------------------------------------------------------------------------------------------------
+// The key or button that does an action (kActKeys) for the controller in use (the last one pressed, cellPad 0200):
+// its shape or letter for the source bound to that PS3 button, or for the keyboard the friendlier of its two keys.
+enum { A_CROSS, A_CIRCLE, A_SQUARE, A_TRIANGLE, A_L1 = 8, A_R1 = 9, A_SELECT = 15 };
+std::string src_glyph(int src, int dev)
+{
+    const bool ps = dev == PAD_DEV_PS4 || dev == PAD_DEV_PS5, nin = dev == PAD_DEV_NINTENDO;
+    switch (src) {
+    case SRC_SOUTH: return ps ? "×" : nin ? "B" : "A";
+    case SRC_EAST: return ps ? "○" : nin ? "A" : "B";
+    case SRC_WEST: return ps ? "□" : nin ? "Y" : "X";
+    case SRC_NORTH: return ps ? "△" : nin ? "X" : "Y";
+    case SRC_LSHOULDER: return ps ? "L1" : nin ? "L" : "LB";
+    case SRC_RSHOULDER: return ps ? "R1" : nin ? "R" : "RB";
+    case PORT_SRC_LT: return ps ? "L2" : nin ? "ZL" : "LT";
+    case PORT_SRC_RT: return ps ? "R2" : nin ? "ZR" : "RT";
+    case SRC_START: return ps ? "OPTIONS" : nin ? "+" : "MENU";
+    case SRC_BACK: return nin ? "−" : dev == PAD_DEV_XBOX ? "VIEW" : "SELECT";
+    case SRC_DUP: return "↑";
+    case SRC_DDOWN: return "↓";
+    case SRC_DLEFT: return "←";
+    case SRC_DRIGHT: return "→";
+    default: return src >= 0 && src < SRC_COUNT_ ? kSrc[src][1] : "-";
+    }
+}
+std::string kb_glyph(int act)
+{
+    int pick = 0;
+    for (int k = 0; k < PORT_BIND_KEYS; k++) {
+        const int vk = g_kb[act][k];
+        if (!vk) continue;
+        if (!pick) pick = vk;
+        if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_BACK) { pick = vk; break; }
+    }
+    return pick ? key_label(pick) : "-";
+}
+bool keyboard_in_use() { return pad_last_device() <= PAD_DEV_KEYBOARD; }
+std::string glyph(int act)
+{
+    if (keyboard_in_use()) return kb_glyph(act);
+    const int dev = pad_last_device();
+    if (act == A_SELECT && (dev == PAD_DEV_PS4 || dev == PAD_DEV_PS5)) return "TOUCHPAD";   // its click (cellPad.c 0176)
+    return g_pb[act] < 0 ? "-" : src_glyph(g_pb[act], dev);
+}
+// A key the menu reads itself (the window's keys, wndproc) only when no PS3 button has it: a key bound to one already
+// reaches the menu as that button, and would do both.
+bool key_free(int vk)
+{
+    for (int a = 0; a < (int)PORT_BIND_PAD_COUNT; a++)
+        for (int k = 0; k < PORT_BIND_KEYS; k++) if (g_kb[a][k] == vk) return false;
+    return true;
+}
+// The tab keys on a keyboard: Q and E, else Page Up and Page Down, else what L1 and R1 have.
+void tab_keys(std::string& l, std::string& r)
+{
+    if (!keyboard_in_use()) { l = glyph(A_L1); r = glyph(A_R1); return; }
+    if (key_free('Q') && key_free('E')) { l = "Q"; r = "E"; return; }
+    if (key_free(VK_PRIOR) && key_free(VK_NEXT)) { l = "PgUp"; r = "PgDn"; return; }
+    l = kb_glyph(A_L1); r = kb_glyph(A_R1);
+}
+// A long INFO value (a folder) would run over its row's label: the row shows its end, the notes show it whole.
+constexpr size_t kInfoMax = 36;
+size_t utf8_len(const std::string& t) { size_t n = 0; for (unsigned char c : t) n += (c & 0xC0) != 0x80; return n; }
+std::string info_short(const std::string& t)
+{
+    if (utf8_len(t) <= kInfoMax) return t;
+    size_t at = t.size(), n = 0;
+    while (at > 0 && n < kInfoMax - 1) { at--; if (((unsigned char)t[at] & 0xC0) != 0x80) n++; }
+    return "\xE2\x80\xA6" + t.substr(at);   // ...
+}
+int on_index(const Row& r) { for (size_t i = 0; i < r.vals.size(); i++) if (r.vals[i] == "on") return (int)i; return 1; }
+
 std::string value_rml(const Row& r)
 {
     std::string v;
-    if (r.kind == INFO) v = esc(r.info);
+    if (r.kind == INFO) v = esc(info_short(r.info));
     else if (r.kind == BIND) {
         const int i = (int)(&r - g_rows.data());
         if (i == g_listen)
@@ -962,13 +1049,33 @@ std::string value_rml(const Row& r)
             for (int k = 0; k < PORT_BIND_KEYS; k++)
                 v += "<span class=\"slot" + std::string(k == g_slot ? " sel" : "") + "\">" + esc(key_label(g_kb[r.act][k])) + "</span>";
     }
-    else if (r.kind == CHOICE && r.vals.size() > 1) v = "‹ " + esc(label_of(r, r.cur)) + " ›";
-    else if (r.kind != BUTTON) v = esc(label_of(r, r.cur));
+    else if (r.soon && r.kind != BUTTON) v = esc(label_of(r, r.cur));
+    else if (r.kind == CHOICE && r.vals.size() > 1) {
+        // ‹ value ›, the arrow at an end dim (LEFT and RIGHT stop there), and where the value is among them.
+        const int n = (int)r.vals.size();
+        v = "<span class=\"arr al" + std::string(r.cur == 0 ? " end" : "") + "\">‹</span>" + esc(label_of(r, r.cur)) +
+            "<span class=\"arr ar" + std::string(r.cur == n - 1 ? " end" : "") + "\">›</span>";
+        if (n <= 12) {
+            v += "<span class=\"pips\">";
+            for (int k = 0; k < n; k++) v += k == r.cur ? "<span class=\"pip on\"></span>" : "<span class=\"pip\"></span>";
+            v += "</span>";
+        } else {
+            char w[32]; snprintf(w, sizeof w, "%.1f%%", 100.0 * r.cur / (n - 1));
+            v += "<span class=\"track\"><span class=\"fill\" style=\"width: " + std::string(w) + "\"></span></span>";
+        }
+    }
+    else if (r.kind == TOGGLE && r.vals.size() == 2) {   // both words, OFF then ON, the one in effect filled
+        const bool on = r.cur == on_index(r);
+        v = "<span class=\"seg" + std::string(on ? "" : " act") + "\">" + esc(tr("val.off")) + "</span><span class=\"seg on" +
+            (on ? " act" : "") + "\">" + esc(tr("val.on")) + "</span>";
+    }
+    else if (r.kind == BUTTON) v = "<span class=\"go\"><span class=\"kg\">" + esc(glyph(A_CROSS)) + "</span></span>";
+    else v = esc(label_of(r, r.cur));
     if (r.soon) v = (v.empty() ? "" : v + "  ") + "<span class=\"soon\">" + tr("soon") + "</span>";
     return v;
 }
 
-void refresh_row(int i)
+void draw_row(int i)
 {
     Row& r = g_rows[i];
     char id[16]; snprintf(id, sizeof id, "v%d", i);
@@ -976,11 +1083,39 @@ void refresh_row(int i)
     snprintf(id, sizeof id, "r%d", i);
     set_class(id, "changed", r.restart && r.cur != r.boot);
 }
+int own_row(int i) { return g_rows[i].twin >= 0 ? g_rows[i].twin : i; }   // a QUICK row's row in its own tab
+// A row and its QUICK twin, from the row in its own tab (whichever of the two changed).
+void refresh_row(int i)
+{
+    const int o = own_row(i);
+    for (size_t j = 0; j < g_rows.size(); j++) {
+        if ((int)j != o && g_rows[j].twin != o) continue;
+        Row& r = g_rows[j];
+        if ((int)j != o) { r.cur = g_rows[o].cur; r.boot = g_rows[o].boot; r.info = g_rows[o].info; }
+        draw_row((int)j);
+    }
+}
+// Rows set while the menu was closed (an exclusive fullscreen refused, a height the renderer could not make): their
+// twins, before the panel shows.
+void sync_twins()
+{
+    for (size_t j = 0; j < g_rows.size(); j++) {
+        const Row& r = g_rows[j];
+        if (r.twin >= 0 && (r.cur != g_rows[r.twin].cur || r.boot != g_rows[r.twin].boot)) refresh_row((int)j);
+    }
+}
 
 void refresh_desc()
 {
     if (g_sel < 0) return;
     const Row& r = g_rows[g_sel];
+    {   // VIDEO · 03 / 12
+        int first = g_sel, last = g_sel;
+        while (first > 0 && g_rows[first - 1].tab == r.tab) first--;
+        while (last + 1 < (int)g_rows.size() && g_rows[last + 1].tab == r.tab) last++;
+        char t[48]; snprintf(t, sizeof t, " · %02d / %02d", g_sel - first + 1, last - first + 1);
+        set_text("desc_pos", esc(tr(std::string("tab.") + kTabKeys[r.tab])) + t);
+    }
     set_text("desc_title", esc(row_title(r)));
     set_text("desc_text", esc(!r.desc.empty() ? r.desc + (strncmp(r.id, "mod.", 4) ? "" : " " + tr("desc.mod")) :
                               tr(r.kind == BIND ? (r.pad ? "desc.pad_bind" : "desc.kb_bind") : std::string("desc.") + r.id)));
@@ -1010,6 +1145,7 @@ void refresh_desc()
         if (p != std::string::npos) o.replace(p, 2, label_of(r, r.orig));
         note = note.empty() ? o : note + "<br/>" + esc(o);
     } else note = esc(note);
+    if (r.kind == INFO && utf8_len(r.info) > kInfoMax) { note = esc(r.info) + (note.empty() ? "" : "<br/>" + note); warn = false; }
     set_text("desc_note", note);
     set_class("desc_note", "warn", warn);
     set_class("sview", "shown", !strncmp(r.id, "stick_", 6));
@@ -1042,18 +1178,21 @@ void update_sview()
     set_text("sv_txt", t);
 }
 
+void refresh_help();
 void focus_row(int i, bool scroll)
 {
     char id[16];
     const int was = g_sel;
     if (g_sel >= 0) { snprintf(id, sizeof id, "r%d", g_sel); set_class(id, "focus", false); }
     g_sel = i;
+    g_tab_row[g_rows[i].tab] = i;
     snprintf(id, sizeof id, "r%d", i);
     if (Rml::Element* e = el(id)) {
         e->SetClass("focus", true);
         if (scroll) e->ScrollIntoView(Rml::ScrollIntoViewOptions(Rml::ScrollAlignment::Nearest));
     }
     refresh_desc();
+    if ((was >= 0 && g_rows[was].kind == BIND) != (g_rows[i].kind == BIND)) refresh_help();
     if (was != i && g_mode == M_PANEL) restart_class("desc", "swap");   // the description fades in anew
     if (g_trace) fprintf(stderr, "[menu] focus %s at %.3f s\n", g_rows[i].id, now_s() - g_boot_s);
 }
@@ -1065,46 +1204,67 @@ int first_row(int tab)
 }
 
 void bind_stop(const char* why);
+bool g_scroll_pending;   // the focused row into view once the list has its layout (draw, next frame)
 void select_tab(int t, bool cascade)
 {
     bind_stop("tab changed");
+    const bool other = t != g_tab;
     g_tab = t;
     char id[16];
     for (int k = 0; k < T_COUNT; k++) {
         snprintf(id, sizeof id, "t%d", k); set_class(id, "sel", k == t);
         snprintf(id, sizeof id, "l%d", k); set_class(id, "shown", k == t);
     }
-    focus_row(first_row(t), true);
-    if (!cascade) return;
-    // Rows come in one after another: 20 ms apart, 0.3 s at most in all.
-    int n = 0;
-    for (size_t i = 0; i < g_rows.size(); i++) {
-        if (g_rows[i].tab != t) continue;
-        snprintf(id, sizeof id, "r%d", (int)i);
-        if (Rml::Element* e = el(id)) {
-            const Rml::Property from(0.0f, Rml::Unit::NUMBER);
-            const float delay = n * 0.02f > 0.16f ? 0.16f : n * 0.02f;
-            e->Animate("opacity", Rml::Property(1.0f, Rml::Unit::NUMBER), 0.14f, Rml::Tween{Rml::Tween::Cubic, Rml::Tween::Out},
-                       1, false, delay, &from);
-            n++;
-        }
-    }
+    // The row this tab had last, from the top of the list: the tab just shown has no layout yet, so the scroll to
+    // the row waits for the next frame (g_scroll_pending).
+    if (Rml::Element* l = el("list")) l->SetScrollTop(0.0f);
+    const int r = g_tab_row[t] >= 0 && g_rows[g_tab_row[t]].tab == t ? g_tab_row[t] : first_row(t);
+    focus_row(r, false);
+    g_scroll_pending = true;
+    snprintf(id, sizeof id, "%02d", t + 1);
+    set_text("p_bigno", id);
+    if (other || cascade) restart_class("p_bigno", "swap");
+    // Rows come in one after another (menu.rcss, row-in on ".tablist.shown"): the tab shown anew restarts them, also
+    // the same tab on the next open. Only CSS animations: they leave no opacity of their own on a row at the end, so
+    // the rows fade with the panel when it closes. RmlUi 6.3 inherits opacity as a value, it does not multiply it:
+    // the old per-row Animate() left "opacity: 1" on each row and the rows stayed whole while the sheet faded
+    // around them (ui4 run, 2026-12-03).
+    if (cascade) { snprintf(id, sizeof id, "l%d", t); restart_class(id, "shown"); }
 }
 
-void bar_focus(int b)
+// The keys shown (help line, header, the strip's ends, a button's key): for the controller in use, again when it
+// changes (draw) and when a row's focus brings in or takes out "Clear".
+void refresh_help()
 {
-    g_bar_sel = b;
-    char id[8];
-    for (int k = 0; k < B_COUNT; k++) { snprintf(id, sizeof id, "b%d", k); set_class(id, "focus", k == b && g_mode == M_BAR); }
+    const auto kg = [](const std::string& g) { return "<span class=\"kg\">" + esc(g) + "</span>"; };
+    const auto hk = [](const std::string& keys, const char* what) { return "<span class=\"hk\">" + keys + esc(tr(what)) + "</span>"; };
+    std::string l, r;
+    tab_keys(l, r);
+    std::string h = hk(kg("↑↓"), "help.move") + hk(kg("←→"), "help.change") + hk(kg(l) + kg(r), "help.tab") +
+                    hk(kg(glyph(A_CROSS)), "help.select") + hk(kg(glyph(A_CIRCLE)), g_launcher_on ? "help.back" : "help.close");
+    if (g_sel >= 0 && g_rows[g_sel].kind == BIND) h += hk(kg(keyboard_in_use() ? key_label(VK_DELETE) : glyph(A_SQUARE)), "help.clear");
+    else if (!g_launcher_on) h += hk(kg(glyph(A_TRIANGLE)), "help.quit");
+    set_text("help", h);
+}
+void refresh_glyphs()
+{
+    g_glyph_dev = pad_last_device();
+    std::string l, r;
+    tab_keys(l, r);
+    set_text("tk_l", esc(l));
+    set_text("tk_r", esc(r));
+    set_text("h_quit", "<span class=\"kg\">" + esc(glyph(A_TRIANGLE)) + "</span>" + esc(tr("help.quit_game")));
+    set_text("entry_key", esc(glyph(A_SELECT)));
+    for (size_t i = 0; i < g_rows.size(); i++) if (g_rows[i].kind == BUTTON) refresh_row((int)i);
+    refresh_help();
 }
 
-bool make_document()
+// The tabs and their rows, from g_rows (make_document; port_menu_title_changed for the next game's rows).
+int g_lists_gen;   // fill_lists made the tabs and lists anew (their inks too): update_inks places them again
+void fill_lists()
 {
-    g_ctx = Rml::CreateContext("refine_menu", Rml::Vector2i(1280, 720));
-    if (!g_ctx) return false;
-    g_doc = g_ctx->LoadDocument(g_dir + "ui\\menu.rml");
-    if (!g_doc) return false;
-    std::string tabs, lists, bar = "<div id=\"bar_ink\"></div>";
+    g_lists_gen++;
+    std::string tabs = "<div id=\"tab_ink\"><div class=\"sk\"></div></div><span class=\"kg tkey\" id=\"tk_l\"></span>", lists;
     for (int t = 0; t < T_COUNT; t++) {
         tabs += "<div class=\"tab\" id=\"t" + std::to_string(t) + "\"><span class=\"tno\">" + (t < 9 ? "0" : "") + std::to_string(t + 1) + "</span>" + esc(tr(std::string("tab.") + kTabKeys[t])) + "</div>";
         lists += "<div class=\"tablist\" id=\"l" + std::to_string(t) + "\"><div class=\"pill\" id=\"pill" + std::to_string(t) + "\"></div>";
@@ -1123,18 +1283,19 @@ bool make_document()
         }
         lists += "</div>";
     }
-    for (int b = 0; b < B_COUNT; b++) {
-        bar += "<div class=\"btab" + std::string(kBarSoon[b] ? " off" : "") + "\" id=\"b" + std::to_string(b) + "\">" +
-               esc(tr(std::string("bar.") + kBarKeys[b])) +
-               (kBarSoon[b] ? "<span class=\"soon\">" + tr("soon") + "</span>" : "") + "</div>";
-    }
+    tabs += "<span class=\"kg tkey\" id=\"tk_r\"></span>";
     set_text("tabs", tabs);
     set_text("list", lists);
-    set_text("bar_tabs", bar);
-    std::string help, h = tr("menu.help") + "|";
-    for (size_t at = 0, bar_at; (bar_at = h.find('|', at)) != std::string::npos; at = bar_at + 1)
-        help += "<span class=\"hk\">" + esc(h.substr(at, bar_at - at)) + "</span>";
-    set_text("help", help);
+}
+bool make_document()
+{
+    g_ctx = Rml::CreateContext("refine_menu", Rml::Vector2i(1280, 720));
+    if (!g_ctx) return false;
+    g_doc = g_ctx->LoadDocument(g_dir + "ui\\menu.rml");
+    if (!g_doc) return false;
+    fill_lists();
+    set_text("entry_txt", esc(tr("entry.text")));
+    refresh_glyphs();
     return true;
 }
 
@@ -1156,11 +1317,11 @@ void prepare_gpu()
     g_ctx->SetDimensions(Rml::Vector2i(rc.right - rc.left > 0 ? rc.right - rc.left : 1280, h));
     g_ctx->SetDensityIndependentPixelRatio((float)h / 1080.0f * g_scale);
     g_doc->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
-    for (const char* id : {"dim", "bar", "panel", "confirm", "fps"}) set_class(id, "shown", true);
+    for (const char* id : {"dim", "panel", "confirm", "fps"}) set_class(id, "shown", true);
     for (int t = 0; t < T_COUNT; t++) { char id[8]; snprintf(id, sizeof id, "l%d", t); set_class(id, "shown", true); }
     g_ctx->Update();
     g_ctx->Render();   // cl_ is null: nothing recorded
-    for (const char* id : {"dim", "bar", "panel", "confirm", "fps"}) set_class(id, "shown", false);
+    for (const char* id : {"dim", "panel", "confirm", "fps"}) set_class(id, "shown", false);
     g_doc->Hide();
     g_ctx->Update();
     fprintf(stderr, "[menu] GPU side ready off the frame in %.1f ms\n", (now_s() - t0) * 1e3);
@@ -1176,6 +1337,7 @@ DWORD WINAPI boot_thread(LPVOID)
     for (const char* f : {"ChakraPetch-Medium.ttf", "ChakraPetch-SemiBold.ttf", "ChakraPetch-BoldItalic.ttf", "IBMPlexMono-Medium.ttf", "DelaGothicOne-Regular.ttf"})
         ok = ok && Rml::LoadFontFace(g_dir + "ui\\fonts\\" + f);
     ok = ok && make_document();
+    if (ok) sysui_skin_init(g_ctx, g_dir);   // the save data list and its dialogs, drawn here (ui/sysui.rml)
     fprintf(stderr, "[menu] boot %s in %.1f ms\n", ok ? "ready" : "FAILED", (now_s() - t0) * 1e3);
     if (ok) prepare_gpu();
     InterlockedExchange(&s_ready, ok ? 1 : -1);
@@ -1209,14 +1371,13 @@ void restart_class(const char* id, const char* cls)
 }
 void restart_anim(const char* id) { restart_class(id, "open"); }
 
-void open_bar()
+void open_panel();
+// F1, the menu button or a long SELECT: the settings, in one press (SETLIST 2, 2026-12-03: the quick bar before them
+// was one press more and showed through the panel; its Quit is in the panel's header, under TRIANGLE).
+void open_menu()
 {
     gate_on();
     g_doc->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
-    show_el("bar");
-    restart_anim("bar");
-    g_mode = M_BAR;
-    bar_focus(g_bar_sel == B_QUIT ? B_QUIT : B_SETTINGS);
     g_opened_at = now_s();
     // In a song, the game's own pause first (its START), so the song clock, the audio and the judgement
     // stop the way the game stops them. In a song = the song clock moved in the last 0.3 s and the game
@@ -1228,7 +1389,8 @@ void open_bar()
         InterlockedExchange(&g_port_overlay_inject, s_inject_start | s_inject_mouse);
         g_pause_check_at = g_opened_at + 0.6;
     }
-    fprintf(stderr, "[menu] bar open at %.3f s%s\n", g_opened_at - g_boot_s, in_song ? ", in a song: START for the game's pause" : "");
+    fprintf(stderr, "[menu] open at %.3f s%s\n", g_opened_at - g_boot_s, in_song ? ", in a song: START for the game's pause" : "");
+    open_panel();
 }
 
 void open_panel()
@@ -1239,12 +1401,16 @@ void open_panel()
         audio_rows_fill();
         refresh_row(i);
     }
-    bar_focus(g_bar_sel);
+    sync_twins();
+    set_class("h_quit", "gone", g_launcher_on);
+    refresh_glyphs();
     show_el("dim");
     show_el("panel");
     restart_anim("panel");
     select_tab(g_tab, true);
-    if (const char* rid = getenv("PORT_MENU_ROW")) { const int ri = find_row(rid); if (ri >= 0 && g_rows[ri].tab == g_tab) focus_row(ri, true); }   // diagnostic
+    if (const char* rid = getenv("PORT_MENU_ROW"))   // diagnostic: that row, in the open tab (QUICK has twins)
+        for (size_t i = 0; i < g_rows.size(); i++)
+            if (g_rows[i].tab == g_tab && !strcmp(g_rows[i].id, rid)) { focus_row((int)i, true); break; }
     g_opened_at = now_s();
     fprintf(stderr, "[menu] panel open (tab %s)\n", kTabKeys[g_tab]);
 }
@@ -1253,7 +1419,7 @@ void bind_stop(const char* why);
 void close_all()
 {
     bind_stop("menu closed");
-    for (const char* id : {"dim", "bar", "panel", "confirm"}) hide_el(id);   // the document hides once they are gone (draw)
+    for (const char* id : {"dim", "panel", "confirm"}) hide_el(id);   // the document hides once they are gone (draw)
     g_mode = M_CLOSED;
     InterlockedExchange(&s_shown, 0);
     s_closed_at = now_s();
@@ -1265,7 +1431,7 @@ void open_confirm(Confirm c)
 {
     g_confirm = c;
     g_mode = M_CONFIRM;
-    g_conf_sel = c == C_RESTART ? 0 : 1;   // Quit asks with No first
+    g_conf_sel = c == C_QUIT ? 1 : 0;   // Quit asks with No first
     set_text("confirm_text", esc(tr(c == C_QUIT ? "confirm.quit" : "confirm.restart")));
     set_text("confirm_note", c == C_RESTART ? esc(tr("confirm.restart_note")) : "");
     set_text("cyes", esc(tr("confirm.yes")));
@@ -1275,13 +1441,18 @@ void open_confirm(Confirm c)
     set_class("cno", "focus", g_conf_sel == 1);
 }
 
-void panel_back()
+// Out of the settings: back to the game, in one press (the author's video, 2026-11-24), or to the start screen's menu.
+void leave_panel()
 {
+    if (!g_launcher_on) { close_all(); return; }
     hide_el("panel");
     hide_el("dim");
-    g_mode = g_launcher_on ? M_LAUNCHER : M_BAR;
-    bar_focus(B_SETTINGS);
-    if (pending_restart()) open_confirm(C_RESTART);
+    g_mode = M_LAUNCHER;
+}
+void panel_back()
+{
+    if (pending_restart()) { open_confirm(C_RESTART); return; }   // a change that needs a restart asks first
+    leave_panel();
 }
 
 void best_answer(bool yes);
@@ -1290,51 +1461,64 @@ void confirm_answer(bool yes)
     hide_el("confirm", 0.16);
     if (g_confirm == C_BEST) { best_answer(yes); return; }
     if (g_confirm == C_QUIT) {
-        if (!yes) { g_mode = M_BAR; bar_focus(B_QUIT); return; }
+        if (!yes) { g_mode = M_PANEL; return; }
         // ps3_host_quit sends REQUEST_EXITGAME and only ends the process once no save is being written.
         if (ps3_savedata_busy()) {
             set_text("confirm_note", esc(tr("confirm.saving")));
             show_el("confirm");
         }
         g_quitting = true;
-        ps3_host_quit("Quit from the port's quick bar");
+        ps3_host_quit("Quit from the port's menu");
         return;
     }
-    g_mode = g_launcher_on ? M_LAUNCHER : M_BAR;
-    bar_focus(B_SETTINGS);
-    if (yes && g_launcher_on) {
+    if (!yes) { leave_panel(); return; }   // "Restart now?" No: out as asked, the change waits for the next start
+    if (g_launcher_on) {
         // The game has not started: there is nothing to save or to ask to exit. Same command line.
         g_relaunch = GetCommandLineW();
         fprintf(stderr, "[menu] restart from the start screen\n");
         relaunch_at_exit();
         ExitProcess(0);
     }
-    if (yes) {
-        g_relaunch = GetCommandLineW();
-        atexit(relaunch_at_exit);
-        g_quitting = true;
-        ps3_host_quit("Restart from the port's settings");
-    }
+    g_relaunch = launch_cmd();
+    atexit(relaunch_at_exit);
+    g_quitting = true;
+    ps3_host_quit("Restart from the port's settings");
 }
 
 void refresh_binds();
-void change(int dir)
+// The value's knock toward the side pressed (menu.rcss): a step, or a smaller one where it cannot go on.
+void knock(int i, int dir, bool moved)
+{
+    char vid[16]; snprintf(vid, sizeof vid, "v%d", i);
+    Rml::Element* v = el(vid);
+    if (!v) return;
+    for (const char* c : {"bump", "bumpl", "nudge", "nudgel"}) v->SetClass(c, false);
+    restart_class(vid, moved ? (dir < 0 ? "bumpl" : "bump") : (dir < 0 ? "nudgel" : "nudge"));
+}
+// LEFT and RIGHT (dir -1 or +1, wrap false): a choice stops at its first and last value, a toggle is OFF on the left
+// and ON on the right, as drawn. CROSS and a click on the row (dir +1, wrap true): the next value, round again from
+// the first. Before 2026-12-03 both went round, and holding RIGHT on the frame rate ran through every rate back to 30.
+void change(int dir, bool wrap)
 {
     if (g_sel < 0) return;
-    Row& r = g_rows[g_sel];
+    const int gi = own_row(g_sel);
+    Row& r = g_rows[gi];
     if (r.kind == BIND) {
         if (!r.pad) { g_slot = (g_slot + PORT_BIND_KEYS + dir) % PORT_BIND_KEYS; refresh_binds(); }
         return;
     }
     if (r.soon || (r.kind != CHOICE && r.kind != TOGGLE) || r.vals.size() < 2) return;
     const int n = (int)r.vals.size();
-    r.cur = r.kind == TOGGLE ? 1 - r.cur : (r.cur + dir + n) % n;
+    int want;
+    if (r.kind == TOGGLE) want = wrap ? 1 - r.cur : dir > 0 ? on_index(r) : 1 - on_index(r);
+    else want = wrap ? (r.cur + dir + n) % n : r.cur + dir < 0 ? 0 : r.cur + dir >= n ? n - 1 : r.cur + dir;
+    if (want == r.cur) { knock(g_sel, dir, false); return; }
+    r.cur = want;
     if (r.ini) ini_write(r.ini, r.vals[r.cur]);
     if (!r.restart) apply_live(r);
-    refresh_row(g_sel);
+    refresh_row(gi);
     refresh_desc();
-    char vid[16]; snprintf(vid, sizeof vid, "v%d", g_sel);
-    restart_class(vid, "bump");   // the new value gives a small pop
+    knock(g_sel, wrap ? +1 : dir, true);
 }
 
 
@@ -1435,7 +1619,7 @@ void open_confirm_text(const std::string& rml, const char* yes, const char* no)
     set_text("confirm_note", "");
     set_text("cyes", esc(yes));
     set_text("cno", esc(no));
-    set_class("confirm", "shown", true);
+    show_el("confirm");
     set_class("cyes", "focus", true);
     set_class("cno", "focus", false);
 }
@@ -1619,14 +1803,13 @@ void bind_tick(double now, uint32_t held)
     }
 }
 
-void choose_f2nd_folder();
 void activate()
 {
     if (g_listen >= 0) { bind_stop("click, cancelled"); return; }
     if (g_sel < 0) return;
-    Row& r = g_rows[g_sel];
+    Row& r = g_rows[own_row(g_sel)];
     if (r.soon) return;
-    if (r.kind == CHOICE || r.kind == TOGGLE) { change(+1); return; }
+    if (r.kind == CHOICE || r.kind == TOGGLE) { change(+1, true); return; }
     if (r.kind == BIND) { bind_start(g_sel); return; }
     if (r.kind != BUTTON) return;
     if (!strcmp(r.id, "kb_reset") || !strcmp(r.id, "pad_reset")) {
@@ -1642,8 +1825,6 @@ void activate()
     if (!strcmp(r.id, "open_folder")) {
         CreateDirectoryW(g_data_dir.c_str(), nullptr);
         ShellExecuteW(nullptr, L"open", g_data_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    } else if (!strcmp(r.id, "choose_f2nd")) {
-        choose_f2nd_folder();
     } else if (!strcmp(r.id, "open_mods")) {
         const std::string d = mods_dir(g_dir);
         CreateDirectoryA(d.c_str(), nullptr);
@@ -1674,43 +1855,45 @@ void activate()
     }
 }
 
-int step_row(int dir)
+// The tab's rows are together in g_rows (build_rows adds them tab by tab).
+int last_row(int tab)
 {
-    int i = g_sel;
-    for (;;) {
-        i += dir;
-        if (i < 0 || i >= (int)g_rows.size() || g_rows[i].tab != g_tab) return g_sel;
-        return i;
-    }
+    int i = first_row(tab);
+    while (i >= 0 && i + 1 < (int)g_rows.size() && g_rows[i + 1].tab == tab) i++;
+    return i;
 }
-
-void bar_step(int dir)
+// UP/DOWN: the next row; past the last, the first again (and back), only on a press: a held key stops at the end.
+int step_row(int dir, bool wrap)
 {
-    int b = g_bar_sel;
-    do { b = (b + dir + B_COUNT) % B_COUNT; } while (kBarSoon[b]);
-    bar_focus(b);
+    const int i = g_sel + dir;
+    if (i >= 0 && i < (int)g_rows.size() && g_rows[i].tab == g_tab) return i;
+    if (!wrap) return g_sel;
+    return dir > 0 ? first_row(g_tab) : last_row(g_tab);
 }
+void step_tab(int dir) { select_tab((g_tab + dir + T_COUNT) % T_COUNT, true); }
 
-void bar_activate()
-{
-    if (g_bar_sel == B_SETTINGS) open_panel();
-    else if (g_bar_sel == B_QUIT) open_confirm(C_QUIT);
-}
-
-// A folder from the Windows picker, kept in refine.ini under `key`. False when cancelled.
+// A folder from the Windows picker, kept in refine.ini under `key`. False when cancelled. A refine.ini that cannot be
+// written (REFINE_INI naming a file Windows refuses, run of 2026-12-04 with "<ini>") does not lose the choice: it is
+// in g_ini for this session (ini_write sets it first) and a note says it was not saved.
 bool pick_folder(const wchar_t* title, const char* key)
 {
     BROWSEINFOW bi = {};
     bi.hwndOwner = s_hwnd;
     bi.lpszTitle = title;
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    bool ok = false;
+    bool picked = false;
     if (PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi)) {
         wchar_t path[MAX_PATH];
-        if (SHGetPathFromIDListW(pidl, path)) ok = ini_write(key, narrow(path));
+        if (SHGetPathFromIDListW(pidl, path)) {
+            picked = true;
+            if (!ini_write(key, narrow(path))) {
+                InterlockedExchange(&s_note, 7);
+                InterlockedExchange(&g_port_overlay_active, 1);
+            }
+        }
         CoTaskMemFree(pidl);
     }
-    return ok;
+    return picked;
 }
 
 // "Choose game folder": shown only when the disc's PARAM.SFO could not be read. It keeps the choice in
@@ -1721,48 +1904,12 @@ void launcher_choose_folder()
     pick_folder(L"Choose the folder of your Project DIVA F disc (the one with PS3_GAME)", "game_folder");
 }
 
-// Plan 6h S1: the F 2nd folder (F1 > Interface > Games). The start screen's game choice shows from the next start.
-void choose_f2nd_folder()
-{
-    if (!pick_folder(L"Choose the folder of your Project DIVA F 2nd disc (the one with PS3_GAME)", "f2nd_folder")) return;
-    f2nd_probe();
-    f2nd_rows_fill();
-    refresh_row(find_row("f2nd_folder"));
-    refresh_desc();
-}
-
-// Plan 6h S1: whose menu PLAY opens, on the start screen when both games are set up. 0 F, 1 F 2nd.
-int g_lgame;
-void launcher_games_fill()
-{
-    set_class("l_game", "gone", !g_f2nd.disc);
-    if (!g_f2nd.disc) return;
-    const std::string dot = " \xC2\xB7 ";
-    std::string h = "<div class=\"gopt" + std::string(g_lgame == 0 ? " sel" : "") + "\" id=\"g0\">Project DIVA F<br/><span class=\"gsub\">" +
-                    esc(cellGame_title_id_str()) + dot + esc(tr("launcher.ready")) + "</span></div>";
-    h += "<div class=\"gopt" + std::string(g_lgame == 1 ? " sel" : "") + (g_f2nd.runnable ? "" : " off") + "\" id=\"g1\">Project DIVA F 2nd<br/>" +
-         "<span class=\"gsub\">" + esc(g_f2nd.title_id) + dot + esc(tr(g_f2nd.runnable ? "launcher.ready" : "launcher.f2nd_pending")) + "</span></div>";
-    set_text("l_game", h);
-}
 void launcher_toast(const std::string& rml)
 {
     set_text("l_toast", rml);
     set_class("l_toast", "shown", true);
     g_toast_until = now_s() + 3.0;
 }
-void launcher_game(int k)
-{
-    if (g_launch_t >= 0 || !g_f2nd.disc || k == g_lgame) return;
-    if (k == 1 && !g_f2nd.runnable) {
-        launcher_toast(esc(tr("launcher.f2nd_toast")));
-        fprintf(stderr, "[launcher] F 2nd chosen, but %s is not there: the menu stays F's\n", f2nd_exe().c_str());
-        return;
-    }
-    g_lgame = k;
-    ini_write("menu_game", k ? "f2nd" : "f");
-    launcher_games_fill();
-}
-
 void launcher_focus(int i)
 {
     if (g_launch_t >= 0) return;   // on its way out
@@ -1774,37 +1921,33 @@ void launcher_activate()
 {
     if (g_launch_t >= 0) return;
     if (g_lsel == 0) { g_launch_t = now_s(); set_class("launcher", "launching", true); return; }
-    if (g_lsel == 1) { g_bar_sel = B_SETTINGS; open_panel(); g_mode = M_PANEL; return; }
+    if (g_lsel == 1) { open_panel(); return; }
     ExitProcess(0);   // QUIT: the game has not started, nothing to save
 }
 
-// One logical press, from the pad (edges and auto-repeat), the keyboard (through cellPad) or the mouse.
-void press(uint32_t b)
+// One logical press, from the pad (edges and auto-repeat), the keyboard (through cellPad) or the mouse. rep: the
+// directions in b that come from holding them (draw), not from a new press.
+void press(uint32_t b, uint32_t rep)
 {
+    if (g_quitting) return;   // the game is on its way out (Quit, a restart, a switch): nothing more to change
     switch (g_mode) {
     case M_LAUNCHER:
         if (b & PAD_UP) launcher_focus(g_lsel - 1);
         if (b & PAD_DOWN) launcher_focus(g_lsel + 1);
-        if (b & PAD_LEFT) launcher_game(0);
-        if (b & PAD_RIGHT) launcher_game(1);
         if (b & PAD_CROSS) launcher_activate();
         else if (b & PAD_START) { g_lsel = 0; launcher_activate(); }
         break;
-    case M_BAR:
-        if (b & (PAD_LEFT | PAD_L1)) bar_step(-1);
-        if (b & (PAD_RIGHT | PAD_R1)) bar_step(+1);
-        if (b & PAD_CROSS) bar_activate();
-        else if (b & (PAD_CIRCLE | PAD_START)) close_all();
-        break;
     case M_PANEL:
-        if (b & PAD_UP) focus_row(step_row(-1), true);
-        if (b & PAD_DOWN) focus_row(step_row(+1), true);
-        if (b & PAD_LEFT) change(-1);
-        if (b & PAD_RIGHT) change(+1);
-        if (b & (PAD_L1 | PAD_R1)) select_tab((g_tab + ((b & PAD_R1) ? 1 : T_COUNT - 1)) % T_COUNT, true);
+        if (b & PAD_UP) focus_row(step_row(-1, !(rep & PAD_UP)), true);
+        if (b & PAD_DOWN) focus_row(step_row(+1, !(rep & PAD_DOWN)), true);
+        if (b & PAD_LEFT) change(-1, false);
+        if (b & PAD_RIGHT) change(+1, false);
+        if (b & PAD_L1) step_tab(-1);
+        if (b & PAD_R1) step_tab(+1);
         if (b & PAD_SQUARE) bind_clear();
         if (b & PAD_CROSS) activate();
         else if (b & (PAD_CIRCLE | PAD_START)) panel_back();
+        else if ((b & PAD_TRIANGLE) && !g_launcher_on) open_confirm(C_QUIT);
         break;
     case M_CONFIRM:
         if (g_quitting) break;
@@ -1834,6 +1977,11 @@ bool has_id(Rml::Element* e, const char* want)
     for (; e; e = e->GetParentNode()) if (e->GetId() == want) return true;
     return false;
 }
+bool has_class(Rml::Element* e, const char* want)
+{
+    for (; e && e->GetId().empty(); e = e->GetParentNode()) if (e->IsClassSet(want)) return true;   // up to the value's v<n>
+    return false;
+}
 class Mouse final : public Rml::EventListener {
 public:
     void ProcessEvent(Rml::Event& ev) override
@@ -1852,21 +2000,23 @@ public:
         }
         if (g_mode == M_LAUNCHER) {
             if (click && has_id(t, "gfolder")) { launcher_choose_folder(); return; }
-            if (const int g = id_num(t, 'g'); click && g >= 0 && g < 2) { launcher_game(g); return; }
             if (const int m = id_num(t, 'm'); m >= 0 && m < 3) { launcher_focus(m); if (click) launcher_activate(); }
             return;
         }
-        if (const int b = id_num(t, 'b'); b >= 0 && !kBarSoon[b] && g_mode == M_BAR) {
-            bar_focus(b);
-            if (click) bar_activate();
-            return;
-        }
-        if (g_mode != M_PANEL) return;
+        if (g_mode != M_PANEL || g_quitting) return;
         if (click && has_id(t, "xclose")) { panel_back(); return; }
+        if (click && has_id(t, "h_quit")) { open_confirm(C_QUIT); return; }
+        if (click && has_id(t, "tk_l")) { step_tab(-1); return; }
+        if (click && has_id(t, "tk_r")) { step_tab(+1); return; }
         if (const int k = id_num(t, 't'); k >= 0 && k < T_COUNT) { if (click && k != g_tab) select_tab(k, true); return; }
         if (const int r = id_num(t, 'r'); r >= 0 && r < (int)g_rows.size()) {
             if (r != g_sel) focus_row(r, false);
-            if (click) activate();
+            if (!click) return;
+            // On the value: an arrow steps that way, OFF or ON sets it; anywhere else on the row, as CROSS.
+            if (has_class(t, "al")) change(-1, false);
+            else if (has_class(t, "ar")) change(+1, false);
+            else if (has_class(t, "seg")) change(has_class(t, "on") ? +1 : -1, false);
+            else activate();
         }
     }
 };
@@ -1889,8 +2039,10 @@ void hud_tick(double now)
     }
     set_class("timing", "shown", now < g_tm_until && g_mode == M_CLOSED);
     if (const long n = InterlockedExchange(&s_note, 0)) {
-        set_text("note", esc(tr(n == 1 ? "note.shot" : "note.shot_failed")));
-        g_note_until = now + 2.0;
+        static const char* const kNotes[] = {"", "note.shot", "note.shot_failed", "note.hold_missing",
+                                             "note.menu_ps", "note.menu_xbox", "note.menu_nintendo", "note.ini_failed"};
+        set_text("note", esc(tr(n >= 1 && n <= 7 ? kNotes[n] : "note.shot_failed")));
+        g_note_until = now + (n == 7 ? 8.0 : n == 3 ? 4.0 : n >= 4 ? 5.0 : 2.0);
     }
     set_class("note", "shown", now < g_note_until);
 }
@@ -1908,36 +2060,54 @@ void update_fps_and_clock(double now)
     const double fps = n > 1 ? (n - 1) / (g_present_times.back() - g_present_times.front()) : 0;
     char t[48];
     snprintf(t, sizeof t, "%.0f FPS", fps);
-    if (g_mode != M_CLOSED) set_text("bar_fps", t);
+    if (g_mode != M_CLOSED) set_text("h_fps", t);
     if (g_show_fps) set_text("fps", t);
     SYSTEMTIME st; GetLocalTime(&st);
     if (st.wMinute != g_clock_min) {
         g_clock_min = st.wMinute;
         snprintf(t, sizeof t, "%02d:%02d", st.wHour, st.wMinute);
-        set_text("bar_clock", t);
+        set_text("h_clock", t);
     }
     const int c = find_row("controller");
     std::string pad = g_port_pad_name[0] ? std::string(g_port_pad_name) : tr("val.no_pad");
     if (g_rows[c].info != pad) { g_rows[c].info = pad; refresh_row(c); }
 }
 
-// The four inks, from the layout RmlUi made last frame.
+// The sheet's width for the window, in dp: 76 % of it between 1300 and 1560 dp (the rows and the notes side by side,
+// and not spread over a wide screen), all of it when that is more than the window; when the two columns would not
+// fit (a 4:3 window, a big menu scale), "tight" puts the notes under the rows (menu.rcss).
+void layout_panel(float wdp)
+{
+    static float last = -1;
+    if (fabsf(wdp - last) < 0.5f) return;
+    last = wdp;
+    float w = wdp * 0.76f;
+    w = w < 1300.0f ? 1300.0f : w > 1560.0f ? 1560.0f : w;
+    if (w > wdp) w = wdp;
+    if (Rml::Element* p = el("panel")) p->SetProperty("width", std::to_string((int)w) + "dp");
+    set_class("panel", "tight", w - 64.0f - 170.0f < 1000.0f);
+    if (g_trace) fprintf(stderr, "[menu] window %.0f dp wide: sheet %.0f dp%s\n", wdp, w, w - 234.0f < 1000.0f ? ", tight" : "");
+}
+
+// The inks, from the layout RmlUi made last frame.
 void update_inks()
 {
-    static Ink tab_ink, bar_ink, l_ink, pill[T_COUNT];
+    static Ink tab_ink, l_ink, pill[T_COUNT];
+    static int gen;
+    if (gen != g_lists_gen) {                        // new elements, as after a game switch with the menu open
+        gen = g_lists_gen;
+        tab_ink = {};
+        for (Ink& p : pill) p = {};
+    }
     char id[16];
     if (g_mode == M_PANEL || g_mode == M_CONFIRM) {
         snprintf(id, sizeof id, "t%d", g_tab);
-        place_ink("tab_ink", el(id), true, tab_ink);   // the track index is a column (SETLIST, 2026-11-12)
+        place_ink("tab_ink", el(id), false, tab_ink);   // the tracks are one strip (SETLIST 2, 2026-12-03)
         if (g_sel >= 0 && g_rows[g_sel].tab == g_tab) {
             char pid[16]; snprintf(pid, sizeof pid, "pill%d", g_tab);
             snprintf(id, sizeof id, "r%d", g_sel);
             place_ink(pid, el(id), true, pill[g_tab]);
         }
-    }
-    if (g_mode == M_BAR || g_mode == M_PANEL || g_mode == M_CONFIRM) {
-        snprintf(id, sizeof id, "b%d", g_bar_sel);
-        place_ink("bar_ink", el(id), false, bar_ink);
     }
     if (g_launcher_on) {
         snprintf(id, sizeof id, "m%d", g_lsel);
@@ -1958,9 +2128,16 @@ void draw(const port_overlay_frame* f)
         if (!g_gpu_ok) { g_gpu_failed = true; InterlockedExchange(&g_port_overlay_active, 0); return; }
     }
     const double now = now_s();
+    if (InterlockedExchange(&s_open_quick, 0) && !g_quitting && !g_launcher_on && g_mode == M_CLOSED) {
+        g_tab = T_QUICK;
+        open_menu();
+    }
     if (InterlockedExchange(&s_toggle, 0) && !g_quitting && !g_launcher_on) {
-        if (g_mode == M_CLOSED) open_bar(); else close_all();
-        if (g_mode == M_BAR && g_auto_panel >= 0) { g_tab = g_auto_panel; g_bar_sel = B_SETTINGS; open_panel(); }
+        if (g_mode != M_CLOSED) close_all();
+        else {
+            if (g_auto_panel >= 0) g_tab = g_auto_panel;   // diagnostic: PORT_MENU_PANEL
+            open_menu();
+        }
     }
     if (g_port_exclusive_state == -1) {   // 0167: the swap chain refused exclusive: the row goes back to borderless
         g_port_exclusive_state = 0;
@@ -2007,25 +2184,29 @@ void draw(const port_overlay_frame* f)
     best_tick(now);
     const bool fading = hides_tick(now);
     hud_tick(now);
-    const bool hud = g_show_fps || now < g_tm_until || now < g_note_until;
+    const bool entry = s_opt_up && g_mode == M_CLOSED && !g_launcher_on;
+    set_class("entry", "shown", entry);
+    if (entry && pad_last_device() != g_glyph_dev) refresh_glyphs();   // the tag's button, for the controller in use
+    const bool hud = g_show_fps || now < g_tm_until || now < g_note_until || entry;
+    const bool sy = sysui_skin_frame(now);   // a system screen (save data) is up or going
     if (g_mode == M_CLOSED && !hud && !fading) {
         if (g_doc->IsVisible()) g_doc->Hide();
-        InterlockedExchange(&g_port_overlay_active, 0); g_present_times.clear(); return;
+        if (!sy) { InterlockedExchange(&g_port_overlay_active, 0); g_present_times.clear(); return; }
     }
-    if (g_mode == M_CLOSED && !g_doc->IsVisible()) g_doc->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
+    if (g_mode == M_CLOSED && (hud || fading) && !g_doc->IsVisible()) g_doc->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
     set_class("fps", "shown", g_show_fps && g_mode == M_CLOSED);
 
     if (g_mode != M_CLOSED) {
         uint32_t e = (uint32_t)InterlockedExchange(&s_edges, 0);
         // Holding a direction repeats it: first after 0.4 s, then every 75 ms.
         // A port still at 0xFFFF has not been read since the gate went on (F reads port 0 only): left out.
-        uint32_t held = 0;
+        uint32_t held = 0, rep = 0;
         for (int p = 0; p < 4; p++) if (s_last[p] != 0xFFFF) held |= (uint32_t)s_last[p];
         const uint32_t dirs[4] = {PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT};
         for (int d = 0; d < 4; d++) {
             if (e & dirs[d]) g_rep_next[d] = now + kRepeatDelay;
             else if ((held & dirs[d]) && g_rep_next[d] > 0 && now >= g_rep_next[d]) {
-                e |= dirs[d]; g_rep_next[d] += kRepeatStep;
+                e |= dirs[d]; rep |= dirs[d]; g_rep_next[d] += kRepeatStep;
                 if (g_rep_next[d] < now) g_rep_next[d] = now + kRepeatStep;
             } else if (!(held & dirs[d])) g_rep_next[d] = 0;
         }
@@ -2037,7 +2218,13 @@ void draw(const port_overlay_frame* f)
             e = 0;
         }
         if (InterlockedExchange(&s_clear_req, 0) && g_mode == M_PANEL) bind_clear();
-        if (e) press(e);
+        if (e) press(e, rep);
+        // The window's own keys for the menu (wndproc, only those no PS3 button has): tabs, first and last row.
+        if (const long k = InterlockedExchange(&s_key_req, 0); k && g_mode == M_PANEL && g_listen < 0 && !g_quitting) {
+            if (k <= 2) step_tab(k == 1 ? -1 : +1);
+            else focus_row(k == 3 ? first_row(g_tab) : last_row(g_tab), true);
+        }
+        if (g_mode == M_PANEL && pad_last_device() != g_glyph_dev) refresh_glyphs();   // another controller (or the keyboard)
         const long mx = s_mouse_x, my = s_mouse_y;
         if (InterlockedExchange(&s_mouse_moved, 0) && mx >= 0) g_ctx->ProcessMouseMove(mx, my, 0);
         for (long c = InterlockedExchange(&s_clicks, 0); c > 0; c--) {
@@ -2046,18 +2233,32 @@ void draw(const port_overlay_frame* f)
         }
         if (const long w = InterlockedExchange(&s_wheel, 0)) g_ctx->ProcessMouseWheel(Rml::Vector2f(0.0f, -(float)w / 120.0f), 0);
     }
-    if (g_mode == M_CLOSED && !hud && !fading) { InterlockedExchange(&g_port_overlay_active, 0); return; }
+    // g_hides, not `fading`: a CIRCLE or START that closed the menu just now (press, above) started the fades after
+    // `fading` was read, and this frame turned the overlay off with them pending: the menu went at once, with no fade,
+    // and stayed "closing" until the next open (ui3 run, 2026-12-03).
+    if (g_mode == M_CLOSED && !hud && g_hides.empty() && !sy) { InterlockedExchange(&g_port_overlay_active, 0); return; }
 
     update_fps_and_clock(now);
     update_inks();
     const Rml::Vector2i dim((int)f->width, (int)f->height);
     if (g_ctx->GetDimensions() != dim) g_ctx->SetDimensions(dim);
     g_ctx->SetDensityIndependentPixelRatio((float)f->height / 1080.0f * g_scale);
+    layout_panel((float)f->width / ((float)f->height / 1080.0f * g_scale));
+    if (g_scroll_pending && g_mode != M_CLOSED) {   // select_tab: the list has its layout from the last frame now
+        g_scroll_pending = false;
+        char id[16]; snprintf(id, sizeof id, "r%d", g_sel);
+        if (Rml::Element* r = g_sel >= 0 ? el(id) : nullptr) r->ScrollIntoView(Rml::ScrollIntoViewOptions(Rml::ScrollAlignment::Nearest));
+    }
     if (g_mode == M_PANEL) update_sview();
     g_ctx->Update();
-    if (g_trace && now - g_opened_at < 0.3) {
-        if (Rml::Element* p = el(g_mode == M_PANEL ? "panel" : "bar"))
-            fprintf(stderr, "[menu] +%.3f s opacity %.3f\n", now - g_opened_at, p->GetProperty<float>("opacity"));
+    if (g_trace && (now - g_opened_at < 0.3 || now - s_closed_at < 0.3)) {   // the first 0.3 s after opening or closing
+        Rml::Element* p = el("panel");
+        Rml::Element* d = el("dim");
+        const bool closing = s_closed_at > g_opened_at;
+        if (p && d)
+            fprintf(stderr, "[menu] %s +%.3f s panel %s opacity %.3f, dim %s opacity %.3f\n", closing ? "close" : "open",
+                    now - (closing ? s_closed_at : g_opened_at), p->IsClassSet("shown") ? "shown" : "gone", p->GetProperty<float>("opacity"),
+                    d->IsClassSet("shown") ? "shown" : "gone", d->GetProperty<float>("opacity"));
     }
     if (g_vk) g_render_vk.BeginFrame(f->width, f->height);
     else g_render.BeginFrame((ID3D12GraphicsCommandList*)f->cmd_list, f->rtv, f->width, f->height, f->frame_index);
@@ -2077,6 +2278,7 @@ void draw_vk(uint32_t w, uint32_t h)
 void request_toggle(const char* why)
 {
     if (s_ready != 1) { fprintf(stderr, "[menu] %s: menu %s\n", why, s_ready ? "failed to load" : "still loading"); return; }
+    fprintf(stderr, "[menu] toggle by %s at %.3f s\n", why, now_s() - g_boot_s);
     InterlockedExchange(&s_toggle, 1);
     InterlockedExchange(&g_port_overlay_active, 1);
 }
@@ -2138,6 +2340,13 @@ int wndproc(void* hwnd, unsigned msg, uint64_t wp, int64_t lp)
     }
     if (s_listen_kb && (msg == WM_KEYUP || msg == WM_SYSKEYUP)) return 1;
     if (msg == WM_KEYDOWN && wp == VK_DELETE && s_shown && !(lp & (1ll << 30))) InterlockedExchange(&s_clear_req, 1);
+    // With the menu open: Q/E or Page Up/Down change tab, Home/End go to the first or last row, when no PS3 button has
+    // that key (key_free: one that has it already reaches the menu as that button). Not taken from the game: the menu's
+    // gate holds its input while open.
+    if (msg == WM_KEYDOWN && s_shown && !(lp & (1ll << 30)) && key_free((int)wp)) {
+        const long k = wp == 'Q' || wp == VK_PRIOR ? 1 : wp == 'E' || wp == VK_NEXT ? 2 : wp == VK_HOME ? 3 : wp == VK_END ? 4 : 0;
+        if (k) InterlockedExchange(&s_key_req, k);
+    }
     // The cursor hides after kCursorIdle without moving (watch() posts the message), in and out of the menu.
     if (msg == WM_PORT_DISPLAY + 2) {
         POINT p; RECT rc;
@@ -2187,6 +2396,16 @@ int wndproc(void* hwnd, unsigned msg, uint64_t wp, int64_t lp)
     }
 }
 
+// What the menu keeps about the game while it watches it from the game's pad reads (the intro skip, star vibration
+// and timing, Discord's song, the judge log).
+struct GameWatch {
+    struct { bool done; double next; } intro;                                        // skip_intro
+    struct { uint32_t node[16], type[16]; float left[16]; int n; uint32_t good_last, hits_last; float song_last; } star;
+    struct { bool in_song; double since_s; } presence;                               // presence_watch
+    struct { struct { uint32_t node, type, res; } seen[16]; uint32_t counts[12]; } judge;   // judge_log
+};
+GameWatch g_gw;
+
 // 6f p2, diagnostic only: REFINE_JUDGE_LOG=1 prints each change of a live note in the game's judgment list
 // (the list PAD_BOT reads, src/main.cpp: 0x12CE588 +0x14 head, a note +4 next, +0xC type, +0x10 seconds
 // left, +0x118 result) and of the result counters at 0x12CCA00. Read-only, from the guest thread.
@@ -2194,8 +2413,8 @@ int g_judge_log = -1;
 bool judge_node_ok(uint32_t p);
 void judge_log(double now)
 {
-    static struct { uint32_t node, type, res; } seen[16];
-    static uint32_t counts[12];
+    auto& seen = g_gw.judge.seen;
+    auto& counts = g_gw.judge.counts;
     uint32_t p = guest_u32(0x012CE588u + 0x14);
     bool live[16] = {};
     for (int hops = 0; judge_node_ok(p) && hops < 16; hops++, p = guest_u32(p + 4)) {
@@ -2253,8 +2472,8 @@ void timing_judged(float left)
 }
 void star_watch()
 {
-    static uint32_t node[16], type[16]; static float left[16]; static int n; static uint32_t good_last;
-    static uint32_t hits_last; static float song_last;
+    auto& node = g_gw.star.node; auto& type = g_gw.star.type; auto& left = g_gw.star.left; int& n = g_gw.star.n;
+    uint32_t& good_last = g_gw.star.good_last; uint32_t& hits_last = g_gw.star.hits_last; float& song_last = g_gw.star.song_last;
     uint32_t cn[16], ct[16]; float cl[16]; int m = 0;
     for (uint32_t p = guest_u32(kJudge + 0x14); judge_node_ok(p) && m < 16; p = guest_u32(p + 4)) {
         cn[m] = p; ct[m] = guest_u32(p + 0xC); cl[m] = guest_f32(p + 0x10); m++;
@@ -2312,8 +2531,8 @@ std::string song_title()
 }
 void presence_watch(double now)
 {
-    static bool in_song;
-    static double since_s;
+    bool& in_song = g_gw.presence.in_song;
+    double& since_s = g_gw.presence.since_s;
     const bool moving = port_in_song() && now - s_song_seen_at < 3.0;
     const bool paused = guest_f32(kGameSpeed) == 0.0f;
     const bool song = moving || (in_song && paused);
@@ -2332,7 +2551,7 @@ void presence_watch(double now)
 // (9TaskMovie) are up, until the title (12TaskAdvTitle) comes the first time. Vtables from the EBOOT's RTTI.
 void skip_intro(double now)
 {
-    static bool done; static double next;
+    bool& done = g_gw.intro.done; double& next = g_gw.intro.next;
     if (done) return;
     const uint32_t work = guest_u32(guest_u32(0x00BF2A4Cu)), head = work >= 0x10000u && work < 0x40000000u ? guest_u32(work + 4) : 0;
     bool intro = false;
@@ -2355,27 +2574,99 @@ void skip_intro(double now)
     }
 }
 
+// How to open this menu on the controller in use, the first time in a session that each kind of controller is used:
+// a controller has no F1. Every pad has the long SELECT (its SELECT, Back, View or Minus; on a PS4/PS5 pad the
+// touchpad's click) and most have a menu button of their own (Share on PS4/PS5 and Xbox Series, Capture on Switch:
+// cellPad.c 0176, 0214). Not for the keyboard (F1; scripted runs type on it). REFINE_MENU_HINT=0 turns it off.
+void menu_hint()
+{
+    static int on = -1, shown;
+    if (on < 0) { const char* e = getenv("REFINE_MENU_HINT"); on = !(e && *e == '0'); }
+    const int dev = pad_last_device();
+    if (!on || dev <= PAD_DEV_KEYBOARD || dev > PAD_DEV_NINTENDO || (shown & (1 << dev)) || g_mode != M_CLOSED || g_launcher_on) return;
+    shown |= 1 << dev;
+    fprintf(stderr, "[menu] how-to-open note for controller kind %d\n", dev);
+    InterlockedExchange(&s_note, dev == PAD_DEV_XBOX ? 5 : dev == PAD_DEV_NINTENDO ? 6 : 4);
+    InterlockedExchange(&g_port_overlay_active, 1);
+}
+
+// ---- Re:Fine's entry on the game's own options screen (the author 2026-12-03) ----
+// "The settings that matter, also in the game's own settings menu, in sync with the overlay's." F builds that screen
+// from its own widgets (SelectionButtonBoolE, SelectionSliderFrameE... in the EBOOT's RTTI), laid out by its sprite
+// data: a row of ours inside it would mean making the game's objects out of its assets, which the port does not do
+// (CLAUDE.md). So while the screen is up the port shows its entry over it: a tag with a button, which opens this menu
+// on QUICK, whose rows are the very rows of the other tabs (twins: same setting, same refine.ini key). The game's
+// options and the port's are different settings: nothing is set in two places (the one that adds up, the judgement
+// offset, says so in its notes). The button is SELECT, pressed short, which the options screen does not use (its help
+// lines); F1 and the menu button open the menu as always. The screen is told by a task of the game's list (0xBF2A4C,
+// its RTTI names): 10TaskOption 0xBB28A8 (Home > Other, alive in Options 1 and 2), 14TaskOptionMenu 0xBB29C8,
+// 17TaskOptionSetting 0xBB2A40, 18TaskOptionSetting2 0xBB28F0 (runs opt2, opt3); Pause > Options: 16TaskOptionInGame
+// 0xBB2BC8 and 19TaskPauseMenuOption 0xBB2AD8 (run pause2). REFINE_OPTIONS_ENTRY=0 turns it off.
+const uint32_t kOptionVts[] = {0x00BB28A8u, 0x00BB29C8u, 0x00BB2A40u, 0x00BB28F0u, 0x00BB2BC8u, 0x00BB2AD8u};
+int g_opt_entry = -1;
+void options_watch(double now, uint16_t mask)
+{
+    if (g_opt_entry < 0) { const char* e = getenv("REFINE_OPTIONS_ENTRY"); g_opt_entry = !(e && *e == '0'); }
+    if (!g_opt_entry) return;
+    static double next;
+    static uint16_t was;
+    if (now >= next) {
+        next = now + 0.1;
+        bool up = false;
+        const uint32_t work = guest_u32(guest_u32(0x00BF2A4Cu));
+        const uint32_t head = work >= 0x10000u && work < 0x40000000u ? guest_u32(work + 4) : 0;
+        if (head >= 0x10000u && head < 0x40000000u) {
+            uint32_t node = guest_u32(head);
+            for (int i = 0; i < 400 && !up && node != head && node >= 0x10000u && node < 0x40000000u; i++, node = guest_u32(node)) {
+                const uint32_t task = guest_u32(node + 8), vt = task >= 0x10000u && task < 0x40000000u ? guest_u32(task) : 0;
+                for (uint32_t v : kOptionVts) if (vt == v) up = true;
+            }
+        }
+        if (up != (s_opt_up != 0)) {
+            InterlockedExchange(&s_opt_up, up);
+            InterlockedExchange(&g_port_overlay_active, 1);   // draw shows or hides the tag
+            fprintf(stderr, "[menu] the game's options screen %s at %.2f s\n", up ? "is up: entry shown" : "is gone", now - g_boot_s);
+        }
+    }
+    // A press of SELECT (not a hold: that opens the menu anywhere, watch below) while the screen is up and the menu
+    // closed. The hold that follows it does nothing more.
+    if (s_opt_up && (mask & PAD_SELECT) && !(was & PAD_SELECT) && g_mode == M_CLOSED && !g_launcher_on && s_ready == 1) {
+        s_select_fired = true;
+        fprintf(stderr, "[menu] options entry: SELECT at %.3f s\n", now - g_boot_s);
+        InterlockedExchange(&s_open_quick, 1);
+        InterlockedExchange(&g_port_overlay_active, 1);
+    }
+    was = mask;
+}
+
 void watch(unsigned port, uint16_t mask)
 {
     const double now = now_s();
     if (g_judge_log < 0) g_judge_log = getenv("REFINE_JUDGE_LOG") != nullptr;
-    if (port == 0 && g_judge_log) judge_log(now);
-    if (port == 0 && g_skip_intro) skip_intro(now);
+    const bool f0 = port == 0;
+    if (f0 && g_judge_log) judge_log(now);
+    if (f0 && g_skip_intro) skip_intro(now);
+    if (port == 0) options_watch(now, mask);
     if (port == 0 && g_shot_test >= 0 && now - g_boot_s >= g_shot_test) { g_shot_test = -1; extras_screenshot(s_hwnd, shot_done); }
-    if (port == 0 && (g_star_vib > 0 || g_judge_log || g_timing) && port_in_song() && now - s_song_seen_at < 0.3) star_watch();
-    if (port == 0) presence_watch(now);
+    if (f0 && (g_star_vib > 0 || g_judge_log || g_timing) && port_in_song() && now - s_song_seen_at < 0.3) star_watch();
+    if (f0) presence_watch(now);
+    if (port == 0) {   // the hold sound (src/hold_sound.cpp): a sound asked for at boot; its note when one is missing
+        hold_sound_poll();
+        if (hold_sound_take_missing()) { InterlockedExchange(&s_note, 3); InterlockedExchange(&g_port_overlay_active, 1); }
+    }
+    if (port == 0) menu_hint();
     if (port == 0) {
         const float song = guest_f32(kGameSongClock);
         if (song != s_song_last) { s_song_last = song; s_song_seen_at = now; }
-        // ASSUMPTION: F reads SELECT somewhere (not ruled out), so only a hold of 0.5 s opens the bar; a short
+        // ASSUMPTION: F reads SELECT somewhere (not ruled out), so only a hold of 0.5 s opens the menu; a short
         // press still reaches the game as before.
         if (mask & PAD_SELECT) {
             if (s_select_since == 0) s_select_since = now;
             else if (!s_select_fired && now - s_select_since >= kSelectHold) { s_select_fired = true; request_toggle("long SELECT"); }
         } else { s_select_since = 0; s_select_fired = false; }
     }
-    if (g_port_overlay_touchpad) { InterlockedExchange(&g_port_overlay_touchpad, 0); request_toggle("touchpad"); }
-    // Pause on focus lost: the game's own pause (its START, as the bar does), only inside a song that is
+    if (g_port_overlay_touchpad) { InterlockedExchange(&g_port_overlay_touchpad, 0); request_toggle("menu button"); }   // Share, Capture or the touchpad (cellPad.c 0159, 0176, 0214)
+    // Pause on focus lost: the game's own pause (its START, as opening the menu does), only inside a song that is
     // running and with the menu closed. PORT_MENU_FOCUS_TEST=<s> raises the same flag at that second.
     if (port == 0 && g_pause_check_at > 0 && g_mode == M_CLOSED && now >= g_pause_check_at) {   // draw() is not called with the menu closed
         g_pause_check_at = 0;
@@ -2394,7 +2685,7 @@ void watch(unsigned port, uint16_t mask)
         }
     }
     // The START for the game's pause lets go here, on every read, not in draw: draw stops being called once
-    // the menu is closed, and a bar closed within 0.12 s left START held for the rest of the session.
+    // the menu is closed, and a menu closed within 0.12 s left START held for the rest of the session.
     if (s_inject_start && now >= g_inject_until) { g_inject_until = 0; InterlockedExchange(&s_inject_start, 0); }
     // The mouse in the game's menus: one queued press at a time, a release between two.
     if (port == 0) {
@@ -2519,10 +2810,6 @@ void launcher_hook()
         if (!strcmp(f, "PIC1.PNG") && getenv("REFINE_LAUNCHER_NOPIC")) have = false;
         set_class(!strcmp(f, "PIC1.PNG") ? "l_pic" : "l_icon", "gone", !have);
     }
-    g_lgame = g_f2nd.runnable && val("menu_game") == "f2nd" ? 1 : 0;
-    if (g_f2nd.disc && !g_lgame && val("menu_game") == "f2nd")
-        fprintf(stderr, "[launcher] menu_game = f2nd, but %s is not there: F's menu\n", f2nd_exe().c_str());
-    launcher_games_fill();
     gate_on();
     g_launcher_on = true; g_launcher_done = false; g_launch_t = -1;
     set_class("launcher", "launching", false);
@@ -2551,15 +2838,6 @@ void launcher_hook()
         }
     }
     if (own_pad) cellPadEnd();
-    if (g_lgame == 1) {
-        // F 2nd's menu: its own exe with its disc folder, and this one leaves (plan_6h.md §1). The game has not
-        // started, nothing to save. ASSUMPTION: ReFine-F2nd.exe takes its disc folder as ReFine.exe does (P3).
-        const std::string exe = f2nd_exe(), cmd = "\"" + exe + "\" \"" + g_f2nd.folder + "\"";
-        g_relaunch.assign(cmd.begin(), cmd.end());   // ASCII paths (the same ASSUMPTION as g_dir)
-        fprintf(stderr, "[launcher] PLAY: F 2nd's menu, starting %s\n", f2nd_exe().c_str());
-        relaunch_at_exit();
-        ExitProcess(0);
-    }
     for (const char* id : {"dim", "panel", "confirm"}) set_class(id, "shown", false);   // PLAY with the panel open
     set_class("launcher", "shown", false);
     g_launcher_on = false;
@@ -2597,15 +2875,16 @@ extern "C" void port_menu_start(int render_height, int fps_target)
     binds_apply();
     // The Application ID of the author's Discord app (Discord Developer Portal); refine.ini discord_app_id wins.
     discord_start(g_ini.count("discord_app_id") ? g_ini["discord_app_id"] : kDiscordAppId, REFINE_VERSION);
-    for (const Row& r : g_rows) if (r.ini && !r.restart) apply_live(r);
+    for (const Row& r : g_rows) if (r.ini && !r.restart && r.twin < 0) apply_live(r);   // twins: once, by their row
     if (const char* a = getenv("PORT_MENU_AT")) {
         if (sscanf(a, "%lf-%lf", &g_auto_open, &g_auto_close) < 1) g_auto_open = -1;
     }
-    if (const char* p = getenv("PORT_MENU_PANEL")) g_auto_panel = atoi(p);
-    for (const char* p = getenv("PORT_MENU_TABS"); p && *p;) {
-        int t; double at; int used = 0;
-        if (sscanf(p, "%d@%lf%n", &t, &at, &used) != 2) break;
-        g_auto_tabs.push_back({at, t});
+    if (const char* p = getenv("PORT_MENU_PANEL")) g_auto_panel = tab_by_name(p);
+    for (const char* p = getenv("PORT_MENU_TABS"); p && *p;) {   // <tab name or number>@<s>, separated by spaces or commas
+        char n[16]; double at; int used = 0;
+        while (*p == ' ') p++;
+        if (sscanf(p, "%15[a-zA-Z0-9]@%lf%n", n, &at, &used) != 2 || tab_by_name(n) < 0) break;
+        g_auto_tabs.push_back({at, tab_by_name(n)});
         p += used; if (*p == ',') p++;
     }
     g_trace = getenv("PORT_MENU_TRACE") != nullptr;

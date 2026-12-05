@@ -1,0 +1,77 @@
+diff --git a/libs/video/rsx_vk_win.c b/libs/video/rsx_vk_win.c
+--- a/libs/video/rsx_vk_win.c
++++ b/libs/video/rsx_vk_win.c
+@@ -901,7 +901,11 @@ static VkSurf* vk_shared_ds(VkCommandBuffer c, u32 pw, u32 ph)
+  * Textures from guest memory (V2c2)
+  * -----------------------------------------------------------------------*/
+ #define VK_TEX_MAX 2048
+-#define VK_STAGE_BYTES (64ull << 20)
++/* Re:Fine 0217: per frame in flight. 64 MB each used 9.1 MB at most over six songs, their menus and loads (staging
++ * column of [vk-peak], docs/perf.md 2026-12-05); a texture that does not fit waits for the next batch ("staging full"). */
++#define VK_STAGE_BYTES (24ull << 20)
++/* Re:Fine 0217: the most any batch has used of each upload buffer since start, for sizing them (the [vk] line). */
++static u64 s_peak_vb, s_peak_ix, s_peak_rec, s_peak_stage, s_peak_ui, s_peak_ui_tex;
+ typedef struct { u32 off, w, h, fmt, map, cube; u64 csum; u64 last; VkSurf s; } VkTex;
+ static VkTex s_tex[VK_TEX_MAX];
+ static u32 s_ntex;
+@@ -1068,6 +1072,7 @@ static VkTex* vk_tex_get(VkCommandBuffer c, uint32_t f, const rsx_vk_tex* t, u32
+         bc[fc].imageExtent.width = t->w; bc[fc].imageExtent.height = t->h; bc[fc].imageExtent.depth = 1;
+     }
+     s_vk.stage_used = at + dst_bytes;
++    if (s_vk.stage_used > s_peak_stage) s_peak_stage = s_vk.stage_used;
+     vkCmdCopyBufferToImage_(c, s_vk.stage[f], e->s.img, VK_IMAGE_LAYOUT_GENERAL, faces, bc);
+     e->csum = cs; e->last = s_batch;
+     s_vk.tex_uploads++; s_vk.tex_bytes += dst_bytes;
+@@ -1203,6 +1208,9 @@ static int vk_present_shader(VkCommandBuffer c, uint32_t f, uint32_t ii);
+ 
+ void rsx_vk_exec_frame(const rsx_vk_frame* fr)
+ {
++    if (fr->vp_vb_bytes > s_peak_vb) s_peak_vb = fr->vp_vb_bytes;
++    if (fr->vp_indices > s_peak_ix) s_peak_ix = fr->vp_indices;
++    if (fr->draws > s_peak_rec) s_peak_rec = fr->draws;
+     if (!s_vk.dev) return;
+     s_vk.frames++;
+     s_vk.draws += fr->draws;
+@@ -1465,6 +1473,9 @@ void rsx_vk_exec_frame(const rsx_vk_frame* fr)
+                 s_vk.nrt, s_vk.nds, s_nvs, s_vs_bad, s_nfs, s_fs_bad, (unsigned long long)s_vk.skipped_cube, s_npipe, s_pipe_bad,
+                 s_pipe_ms, (unsigned long long)s_vk.skipped_nopipe, s_ntex, (unsigned long long)s_vk.tex_uploads,
+                 (double)s_vk.tex_bytes / 1048576.0, (unsigned long long)s_vk.tex_full, (unsigned long long)s_vk.ds_sampled, 10);
++        fprintf(stderr, "[vk-peak] most in one batch since start: VP vertices %.2f MB, indices %llu, records %llu, staging %.2f MB; overlay %.2f MB (largest texture %.2f MB)%c",
++                (double)s_peak_vb / 1048576.0, (unsigned long long)s_peak_ix, (unsigned long long)s_peak_rec,
++                (double)s_peak_stage / 1048576.0, (double)s_peak_ui / 1048576.0, (double)s_peak_ui_tex / 1048576.0, 10);
+         fprintf(stderr, "[vk-time] per batch ms: wait %.2f, textures %.2f [begin %.2f, surfaces %.2f, units %.2f] (hash %.2f, %.1f MB), draws %.2f, end+present %.2f%c",
+                 s_vk.t_wait / nf, s_vk.t_tex / nf, s_vk.t_a / nf, s_vk.t_b / nf, s_vk.t_c / nf, s_vk.t_hash / nf, (double)s_vk.hash_bytes / nf / 1048576.0, s_vk.t_draw / nf, s_vk.t_end / nf, 10);
+         s_vk.t_wait = s_vk.t_tex = s_vk.t_draw = s_vk.t_end = s_vk.t_hash = s_vk.t_a = s_vk.t_b = s_vk.t_c = 0; s_vk.hash_bytes = 0;
+@@ -1476,7 +1487,11 @@ void rsx_vk_exec_frame(const rsx_vk_frame* fr)
+  * The port's overlay (Re:Fine 0186): see rsx_vk_exec.h
+  * -----------------------------------------------------------------------*/
+ #define VK_UI_TEX  256
+-#define VK_UI_RING (48u << 20)   /* per frame: the meshes, their constants and the pixels of new textures */
++/* Per frame: the meshes, their constants and the pixels of new textures. Re:Fine 0217: 48 MB each used 11.8 MB at
++ * most with the start screen and every tab of the menu; the largest texture, the start screen's picture, is 7.9 MB
++ * ([vk-peak], docs/perf.md 2026-12-05). A texture that does not fit waits for the next frame. ASSUMPTION: the save
++ * screens (sysui_skin.cpp: icons and a list) stay under that; not measured. */
++#define VK_UI_RING (24u << 20)
+ typedef struct { int used, ready, dying; u32 w, h; u8* px; VkSurf s; u64 die_at; } VkUiTex;
+ static struct {
+     VkUiTex tex[VK_UI_TEX];      /* [0] is the white texel */
+@@ -1661,6 +1676,7 @@ static void vk_ui_textures(void)
+         }
+         if (t->ready || !t->px) continue;
+         const u64 bytes = (u64)t->w * t->h * 4, at = (s_ui.used + 15u) & ~15ull;
++        if (bytes > s_peak_ui_tex) s_peak_ui_tex = bytes;
+         if (at + bytes > VK_UI_RING) continue;         /* next frame */
+         VkComponentMapping id; memset(&id, 0, sizeof id);
+         if (!t->s.img && vk_tex_image(c, &t->s, t->w, t->h, VK_FORMAT_R8G8B8A8_UNORM, id, 1)) { free(t->px); t->px = NULL; continue; }
+@@ -1754,7 +1770,10 @@ void rsx_vk_ui_draw(const rsx_vk_ui_cmd* d)
+  * in PRESENT_SRC; 0: nothing done. */
+ static void vk_ui_ring(uint32_t f)   /* this frame's ring from its start, once a frame */
+ {
+-    if (s_ui.ring_frame != s_vk.frames) { s_ui.ring_frame = s_vk.frames; s_ui.used = 0; }
++    if (s_ui.ring_frame != s_vk.frames) {
++        if (s_ui.used > s_peak_ui) s_peak_ui = s_ui.used;
++        s_ui.ring_frame = s_vk.frames; s_ui.used = 0;
++    }
+     s_ui.f = f;
+ }
+ 

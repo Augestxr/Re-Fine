@@ -235,6 +235,7 @@ std::string task_name(uint32_t task)
 struct Aet { uint32_t flags; float f0, f1, frame; std::string sig; bool seen; };
 std::map<uint32_t, Aet> g_aet;                 /* by node address */
 std::map<std::string, int> g_tasks;            /* name -> count */
+std::map<uint32_t, uint32_t> g_sub_last;       /* the screens' own state, by task (the "sub" lines) */
 uint32_t g_aet_mgr;
 int g_sub = 1;                                 /* REFINE_EVT_SUB=0: no "sub" lines */
 int g_aet_dump = 0;
@@ -259,7 +260,7 @@ void tasks_frame(double t)
             cur[nm]++;
             /* the screens' own state (the Sel*, Adv* and result tasks switch on +0x198; SelPv on +0xA1C) */
             if (g_sub) {
-                static std::map<uint32_t, uint32_t> last;
+                std::map<uint32_t, uint32_t>& last = g_sub_last;
                 const uint32_t st = rd(task + (rd(task) == 0xBB2C98u ? 0xA1C : 0x198));
                 auto it = last.find(task);
                 if (it == last.end()) last[task] = st;

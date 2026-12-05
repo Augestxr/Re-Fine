@@ -39,7 +39,7 @@ A, B = load(sys.argv[1]), load(sys.argv[2])
 tot = [0.0, 0.0]
 for (oa, ra), (ob, rb) in zip(A.items(), B.items()):
     t0, t1 = max(ra[0][0], rb[0][0]), min(ra[-1][0], rb[-1][0])
-    if t1 - t0 < 1.0: continue
+    if t1 - t0 < 0.5: continue          # a 30 fps trace is 360 lines of all the osages: under a second
     sa, sb = series(ra, t0, t1), series(rb, t0, t1)
     win = int(0.25 * len(sa) / (t1 - t0))
     wa, wb = swing(sa, win), swing(sb, win)

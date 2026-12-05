@@ -54,7 +54,12 @@ that possible.
   filtering, sharpening and resampling options.
 - ⚙️ **In-game menu on F1** for video, audio, controls and interface. Settings live in
   `%LOCALAPPDATA%\ReFine\refine.ini`, logs in `%LOCALAPPDATA%\ReFine\logs`.
-- 🎮 Keyboard, mouse in the game's menus, and controllers through SDL3.
+- 🎮 Keyboard, mouse in the game's menus, and controllers through SDL3. The F1 menu opens from any
+  controller (long SELECT or its menu button) and from the game's own options screen (QUICK tab).
+- 🔔 **Hold sound** (on by default): a sustained sound while you keep a hold note down, made from a
+  sound on your own disc. Off in F1 → Audio.
+- 🪶 **Light on memory.** About 730 MB of RAM in a song on the development PC (Ryzen 5 5600G, RTX 3060),
+  and the main thread uses under a fifth of one CPU core at 60 fps.
 - 🧰 **Optional extras** (off by default): judgement offset, timing display, skip the intro movie,
   automatic save backups, F12 screenshots and mute in background. Discord Rich Presence is optional.
 - 🔁 Each high frame rate fix has a `REFINE_*` switch to turn it off and get the original behaviour back.
@@ -102,8 +107,6 @@ The installer is described in [docs/INSTALLER.md](docs/INSTALLER.md).
 - **Not every song has been checked** at high frame rates yet; a census of the rest is in progress.
 - **`display` mode** reads the main monitor only; with the window on a monitor of a different refresh
   rate it may pick the wrong value.
-- **F / F2nd selector.** The menu can already switch between F and F2nd, but F2nd is not ported yet
-  and shows "port pending".
 - **Controllers.** Vibration, remapping and double stars on a physical controller are not fully verified.
 - **Tested on few PCs.** PCs with little RAM and install paths with non-ASCII characters are untested.
   Machines without a recent Vulkan driver fall back to D3D12.

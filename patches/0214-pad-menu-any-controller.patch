@@ -1,0 +1,52 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -505,7 +505,7 @@ static void pad_poll_keyboard(void)
+         { CELL_PAD_CTRL_DOWN, 'K' },     { CELL_PAD_CTRL_RIGHT, 'L' },  { CELL_PAD_CTRL_UP, 'u' },
+         { CELL_PAD_CTRL_DOWN, 'd' },     { CELL_PAD_CTRL_LEFT, 'l' },   { CELL_PAD_CTRL_RIGHT, 'r' },
+         { CELL_PAD_CTRL_CROSS, 'n' },    { CELL_PAD_CTRL_CIRCLE, 'b' }, { CELL_PAD_CTRL_START, 's' },
+-        { CELL_PAD_CTRL_START, 'e' },
++        { CELL_PAD_CTRL_START, 'e' },    { CELL_PAD_CTRL_SELECT, 't' },   /* 0214: SELECT, for scripted runs */
+     };
+     const PadKeyBinds* kb = __atomic_load_n(&s_key_binds, __ATOMIC_ACQUIRE);
+     if (!kb) kb = &def;
+@@ -912,7 +912,8 @@ static void pad_shutdown_backend(void)
+  * SDL virtual gamepad, and PAD_VKEYS="<sec>:<keys>:<ms>,..." holds it for automatic
+  * runs: S E W N are the face buttons by position, U D L R the d-pad, s start,
+  * Q and F the left stick left and right, q and f the same at half way, B a rebound
+- * of 0.39 to the right, T the R2 trigger. With PAD_VPAD the focus gate is off, like
++ * of 0.39 to the right, T the R2 trigger, v Back, m MISC1 (Share, Capture), p the
++ * touchpad's click. With PAD_VPAD the focus gate is off, like
+  * PAD_KEYS, unless PAD_VPAD_FOCUS=1. Off unless set.
+  * -----------------------------------------------------------------------*/
+ 
+@@ -1107,10 +1108,17 @@ static void pad_sdl3_read(SDL_Gamepad* gp, PadHostState* hs, int port)
+     for (int a = 0; a < PORT_BIND_PAD_COUNT; a++)
+         if (pb->src[a] >= 0 && pb->src[a] < 32 && ((raw >> pb->src[a]) & 1)) btns |= s_bind_btn[a];
+     /* Re:Fine 0159: the touchpad's click is no PS3 button; it opens the port's quick bar (0176: on a PS4/PS5
+-     * pad this source is Share). */
++     * pad this source is Share). 0214: so does MISC1, the extra button of other pads (Share on an Xbox Series
++     * pad, Capture on a Switch Pro pad or Joy-Con), unless a PS3 button is bound to it; not on a PS4/PS5 pad,
++     * where Share already does it and MISC1 is the PS5's microphone button. Any pad, whatever its buttons, also
++     * has the long SELECT of the port's menu (src/port_menu), which reads the PS3 buttons. */
+     {
+         static int s_touch[PAD_MAX_HOST_PORTS];
+-        const int t = (raw >> SDL_GAMEPAD_BUTTON_TOUCHPAD) & 1;
++        const SDL_GamepadType ty = SDL_GetGamepadType(gp);
++        int misc1_free = ty != SDL_GAMEPAD_TYPE_PS4 && ty != SDL_GAMEPAD_TYPE_PS5;
++        for (int a = 0; a < PORT_BIND_PAD_COUNT; a++)
++            if (pb->src[a] == SDL_GAMEPAD_BUTTON_MISC1) misc1_free = 0;
++        const int t = (int)((raw >> SDL_GAMEPAD_BUTTON_TOUCHPAD) & 1) | (misc1_free & (int)((raw >> SDL_GAMEPAD_BUTTON_MISC1) & 1));
+         if (t && !s_touch[port]) g_port_overlay_touchpad = 1;
+         s_touch[port] = t;
+     }
+@@ -1235,6 +1243,9 @@ static void pad_vpad_step(void)
+         { 'U', SDL_GAMEPAD_BUTTON_DPAD_UP },   { 'D', SDL_GAMEPAD_BUTTON_DPAD_DOWN },
+         { 'L', SDL_GAMEPAD_BUTTON_DPAD_LEFT }, { 'R', SDL_GAMEPAD_BUTTON_DPAD_RIGHT },
+         { 's', SDL_GAMEPAD_BUTTON_START },
++        /* 0214: v Back (SELECT, View, Minus), m MISC1 (Share, Capture), p the touchpad's click */
++        { 'v', SDL_GAMEPAD_BUTTON_BACK },      { 'm', SDL_GAMEPAD_BUTTON_MISC1 },
++        { 'p', SDL_GAMEPAD_BUTTON_TOUCHPAD },
+     };
+     for (unsigned i = 0; i < sizeof vb / sizeof vb[0]; i++)
+         SDL_SetJoystickVirtualButton(s_vp_joy, vb[i].b, hold[(unsigned char)vb[i].c] != 0);
