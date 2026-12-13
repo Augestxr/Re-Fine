@@ -8,8 +8,9 @@
 #   - tiene extension de formato del juego, de disco o de captura (farc, dsc, pam, pv*,
 #     bin, dds, txd, at3, png, jpg...), de volcado de Ghidra (gzf, rep), o
 #   - empieza por la firma de uno de esos formatos (FARC, PAMF, DDS, RIFF, OggS, PNG, JPEG, GIF).
-# Las imagenes propias (iconos del instalador hechos para el port) se aceptan solo bajo
-# tools/installer/art/, con la decision apuntada en docs/decisions.md.
+# Las imagenes propias (arte hecho para el port, nunca capturas) se aceptan solo bajo
+# tools/installer/art/ y en los dos logos del README (res/logo-dark.png, res/logo-light.png;
+# Miguel, 2026-12-13): ahi no se miran ni la extension ni la firma. Otras rutas siguen igual.
 # Mira el contenido staged (el blob del indice), no el del arbol de trabajo.
 # Instalar con tools/install_hooks.ps1 (core.hooksPath = tools/hooks).
 
@@ -35,8 +36,12 @@ while IFS= read -r -d '' f; do
             echo "pre-commit: RECHAZADO $f (partida guardada o arte privado del instalador)" >&2
             fail=1; continue ;;
     esac
+    own_art=0
     case "$lower" in
-        tools/installer/art/*.ico|tools/installer/art/*.png|tools/installer/art/*.bmp) ;;
+        tools/installer/art/*.ico|tools/installer/art/*.png|tools/installer/art/*.bmp|res/logo-dark.png|res/logo-light.png) own_art=1 ;;
+    esac
+    case "$lower" in
+        tools/installer/art/*.ico|tools/installer/art/*.png|tools/installer/art/*.bmp|res/logo-dark.png|res/logo-light.png) ;;
         *.farc|*.dsc|*.pam|*.pamf|*.pvpp|*.pvsc|*.bin|*.dat|*.dds|*.txd|*.txi|*.bon|*.osd|*.osi|        *.at3|*.at9|*.vag|*.ogg|*.wav|*.mp3|*.mp4|*.m2v|*.cpk|*.awb|*.acb|*.sfo|*.self|*.sprx|*.prx|        *.elf|*.iso|*.pkg|*.edat|*.trp|*.sfm|*.png|*.jpg|*.jpeg|*.bmp|*.gif|*.webp|*.tga|        *.gzf|*.rep|*.gpr|*.xml.gz)
             echo "pre-commit: RECHAZADO $f (formato del juego, de disco, de captura o de Ghidra)" >&2
             fail=1; continue ;;
@@ -72,7 +77,7 @@ while IFS= read -r -d '' f; do
         ffd8ff*) what='firma JPEG' ;;
         *) what='' ;;
     esac
-    if [ -n "$what" ]; then
+    if [ -n "$what" ] && [ "$own_art" -eq 0 ]; then
         echo "pre-commit: RECHAZADO $f ($what)" >&2
         fail=1
     fi
