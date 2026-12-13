@@ -1,157 +1,162 @@
-<div align="center">
-
-<!-- ART SLOT: top banner (about 1280x400). Own art only: no game assets, screenshots or official logos.
-     Upload the image by dragging it into GitHub's web editor (it gives a user-attachments URL; the
-     pre-commit hook rejects .png/.jpg in the repo) and uncomment:
+<!-- Top banner slot. Own art only, no game assets or official logos. Upload the image through GitHub's
+     web editor and uncomment:
 <img src="BANNER_URL" alt="Re:Fine" width="100%">
 -->
 
 # Re:Fine
 
-**A native PC port of *Hatsune Miku: Project DIVA F* (PS3), built by static recompilation.**
-<br>The game's own code, translated to C/C++ and running natively on Windows, at any frame rate.
+Re:Fine is a native Windows port of *Hatsune Miku: Project DIVA F* for the PS3, built by statically recompiling
+the game's executable. It is a fan project with no connection to SEGA or Crypton Future Media. The repository
+does not contain any game files, firmware, keys or assets, and the build never downloads them. You need your own
+copy of the disc.
 
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](#-requirements)
-[![Renderer](https://img.shields.io/badge/renderer-Vulkan%20%7C%20D3D12-AC162C?logo=vulkan&logoColor=white)](#-features)
-[![Frame rate](https://img.shields.io/badge/fps-30%20to%201000%20%2B%20unlimited-39C5BB)](#-features)
-[![Built with](https://img.shields.io/badge/built%20with-ps3recomp-555555)](https://github.com/sp00nznet/ps3recomp)
-[![Language](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](src/)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Status](https://img.shields.io/badge/status-work%20in%20progress-orange)](#-known-issues)
+## How it works
 
-**English** · [Español](README.es.md)
+The PS3 executable (BLUS31319, USA, version 01.00) is translated ahead of time into C and C++ with
+[ps3recomp](https://github.com/sp00nznet/ps3recomp). This covers the PPU code and the SPU programs. The output is
+compiled with clang-cl and linked against a runtime that takes the place of the console: memory, threads, file
+system, audio, video decoding, input and the RSX graphics chip. RSX command streams are turned into Vulkan calls
+at run time, with Direct3D 12 as a fallback. The game's shaders are converted on first use and cached on disk.
 
-</div>
+Nothing emulates the CPU. What runs is the original game code, compiled as a regular x64 program on your machine
+from your own disc. The translated code is created during the build and is never stored in this repository. The
+repository holds everything around it: patches to ps3recomp, hooks into specific game functions, the settings
+menu, and the scripts that lift, build and test the port.
 
-> [!IMPORTANT]
-> **Fan project. Not affiliated with, endorsed by or sponsored by SEGA or Crypton Future Media.**
-> You need **your own, legally dumped copy** of the game. **No game files, firmware, keys or assets
-> are included or distributed here**, and none are ever downloaded. All trademarks belong to their
-> owners and are used only to name the game this port works with.
+The game is playable from start to finish.
 
-## 💡 What is this?
+## Frame rate
 
-Re:Fine takes the PS3 executable of *Project DIVA F* (BLUS31319, USA, version 01.00) and translates it
-ahead of time into C/C++ with [ps3recomp](https://github.com/sp00nznet/ps3recomp): both the PPU code and
-the SPU programs. The result is linked with a runtime that stands in for the PS3 (graphics, audio,
-input, files, threads) and compiled into a normal `ReFine.exe`.
+On the PS3 the game logic advances 30 times per second. Re:Fine keeps that logic as it is and draws extra frames
+in between, placing the camera and the characters where they would be at that moment in the song. The game runs
+at its normal speed at any frame rate. The default is 60. The settings menu has presets up to 360 plus an
+unlimited mode, and `refine.ini` accepts any value from 30 to 1000, `unlimited`, or `display` to follow the main
+monitor's refresh rate.
 
-It is **not an emulator** and **not a remake**: the game that runs is SEGA's original code, on your
-PC, built from your own copy. This repository only holds the tools, patches and runtime that make
-that possible.
+Note judgement and audio stay on the audio clock, as on the console. At 30 fps the port runs the game unchanged.
+Every high frame rate fix has its own `REFINE_*` environment variable that turns it off.
 
-<!-- ART SLOT: section divider or illustration (about 1280x200). Own art only. Uncomment when ready:
-<p align="center"><img src="DIVIDER_URL" alt="" width="100%"></p>
--->
+## Requirements
 
-## ✨ Features
+- Windows 10 or 11, 64-bit
+- A GPU with Vulkan support, or Direct3D 12
+- The disc BLUS31319 version 01.00 with no update applied, extracted to a folder that contains `PS3_GAME`
+- [RPCS3](https://rpcs3.net/) with its firmware installed, used once to decrypt `EBOOT.BIN`
+  (Utilities > Decrypt PS3 Binaries). Re:Fine has no decryption code of its own.
 
-- 🎞️ **Any frame rate.** 60 fps by default; the menu offers 30 to 360 and Unlimited, and `refine.ini`
-  takes anything from 30 to 1000, `unlimited`, or `display` (match the main monitor). The game keeps
-  its normal speed, and note judgement and audio stay tied to the audio clock.
-- 🎯 **30 fps is the original.** At 30 fps nothing is changed: it is the game as it shipped.
-- 🖥️ **Vulkan renderer** with a Direct3D 12 fallback; render height up to 2160p, anisotropic
-  filtering, sharpening and resampling options.
-- ⚙️ **In-game menu on F1** for video, audio, controls and interface. Settings live in
-  `%LOCALAPPDATA%\ReFine\refine.ini`, logs in `%LOCALAPPDATA%\ReFine\logs`.
-- 🎮 Keyboard, mouse in the game's menus, and controllers through SDL3. The F1 menu opens from any
-  controller (long SELECT or its menu button) and from the game's own options screen (QUICK tab).
-- 🔔 **Hold sound** (on by default): a sustained sound while you keep a hold note down, made from a
-  sound on your own disc. Off in F1 → Audio.
-- 🪶 **Light on memory.** About 730 MB of RAM in a song on the development PC (Ryzen 5 5600G, RTX 3060),
-  and the main thread uses under a fifth of one CPU core at 60 fps.
-- 🧰 **Optional extras** (off by default): judgement offset, timing display, skip the intro movie,
-  automatic save backups, F12 screenshots and mute in background. Discord Rich Presence is optional.
-- 🔁 Each high frame rate fix has a `REFINE_*` switch to turn it off and get the original behaviour back.
+The game is compiled on your PC as part of the install. On the development machine (Ryzen 5 5600G) the compile
+step alone takes about six minutes using every thread. Expect it to need around 10 GB of disk space, although
+that figure has not been measured on a clean system.
 
-## 📋 Requirements
+## Installing
 
-- Windows 10 or 11, x64.
-- A GPU with Vulkan (preferred) or Direct3D 12.
-- **Your own copy** of the disc (BLUS31319, USA, v01.00, no update), extracted to a folder that
-  contains `PS3_GAME`.
-- [RPCS3](https://rpcs3.net/) with its firmware installed, used **once** to decrypt `EBOOT.BIN`
-  (*Utilities → Decrypt PS3 Binaries*). Re:Fine contains no decryption code and no keys.
-- About 10 GB of free disk space, and an administrator prompt once if the Visual Studio Build Tools
-  (C++ workload) need to be installed. *These figures are estimates, not measured on a clean PC.*
-- Time: the game is translated and compiled **on your PC**. On the development PC the compile step
-  alone takes about 6 minutes with all threads; expect longer on smaller machines.
-
-## 🚀 Installation
-
-1. Get the installer, `ReFineSetup-<version>.exe`. No release has been published here yet, so for
-   now build it yourself with `tools\installer\build_setup.ps1 -Version <x.y.z>`
-   (see [docs/BUILD.md](docs/BUILD.md)).
-2. Run it and pick your game folder. If LLVM, Python or the Build Tools are missing, the installer
-   offers to download them from their official sources and checks their hashes and signatures.
-3. Wait for the translation and compile steps. The result is `ReFine.exe` in the install folder.
-4. Play. Press **F1** at any time for the port's menu.
-
-### Building from source
+No release has been published yet. Until there is one, build the installer from this repository:
 
 ```powershell
-git clone --recurse-submodules https://github.com/Augestxr/Re-Fine.git
-cd Re-Fine
+powershell -ExecutionPolicy Bypass -File tools\installer\build_setup.ps1 -Version <x.y.z>
 ```
 
-Then follow [docs/BUILD.md](docs/BUILD.md): apply the patches to ps3recomp, fetch the pinned
-libraries, put your decrypted executable at `game\EBOOT.elf`, and run the lift and build scripts.
-The installer is described in [docs/INSTALLER.md](docs/INSTALLER.md).
+This writes `dist\ReFineSetup-<x.y.z>\`, which contains the sources and tools but no compiled game. Run
+`ReFineSetup.exe` and choose your game folder. The installer looks for LLVM, Python 3.9 or newer and the Visual
+Studio C++ Build Tools, and offers to download any that are missing from their official sources. LLVM and Python
+are checked against pinned SHA-256 hashes and the Build Tools against Microsoft's signature, which needs one
+administrator prompt. It then uses your RPCS3 to decrypt the executable, lifts the PPU and SPU code, and compiles
+`ReFine.exe` into the install folder. The full steps are in [docs/INSTALLER.md](docs/INSTALLER.md).
 
-## 🐞 Known issues
+When you uninstall, it asks whether to keep your saves and settings.
 
-- **Hair and cloth physics.** Above 30 fps the small hair pieces (bangs) and chest physics still step
-  30 times a second, blended in between. Cloth has not been checked in every song.
-- **Frame pacing.** At 60 fps a few frames still arrive unevenly. With V-Sync, a rate that does not
-  divide your monitor's (120 on a 180 Hz screen) can look uneven: use **Match display**.
-- **Not every song has been checked** at high frame rates yet; a census of the rest is in progress.
-- **`display` mode** reads the main monitor only; with the window on a monitor of a different refresh
-  rate it may pick the wrong value.
-- **Controllers.** Vibration, remapping and double stars on a physical controller are not fully verified.
-- **Tested on few PCs.** PCs with little RAM and install paths with non-ASCII characters are untested.
-  Machines without a recent Vulkan driver fall back to D3D12.
+## Building from source
 
-<!-- ART SLOT: second divider (about 1280x200). Own art only. Uncomment when ready:
-<p align="center"><img src="DIVIDER2_URL" alt="" width="100%"></p>
--->
+You need Git, PowerShell 5.1, Python 3.9 or newer, LLVM (clang-cl), CMake and the Visual Studio Build Tools with
+the C++ workload.
 
-## 🗂️ Repository layout
+```powershell
+git clone https://github.com/Augestxr/Re-Fine.git
+cd Re-Fine
+git submodule update --init external/ps3recomp
+powershell -ExecutionPolicy Bypass -File tools\apply_patches.ps1
+powershell -ExecutionPolicy Bypass -File tools\fetch_ffmpeg.ps1
+powershell -ExecutionPolicy Bypass -File tools\fetch_sdl3.ps1
+powershell -ExecutionPolicy Bypass -File tools\fetch_rmlui.ps1
+powershell -ExecutionPolicy Bypass -File tools\fetch_vulkan.ps1
+```
 
-| Path | What it is |
-|---|---|
-| [`src/`](src/) | the port's own runtime: window, input, audio, renderer glue, timing, in-game menu |
-| [`patches/`](patches/) | patches applied on top of ps3recomp (pinned in `external/`), numbered in order |
-| [`config/`](config/) | lifter configuration: function hooks and instruction patches (by address and hash) |
-| [`tools/`](tools/) | build, lift, test and measurement scripts, and the installer |
-| [`third_party/`](third_party/) | bundled libraries with their licenses |
-| [`docs/`](docs/) | how to build, the installer, and notes on video decoding |
+`apply_patches.ps1` resets ps3recomp to its pinned commit and applies everything in `patches\`. Each fetch
+script checks its download against a pinned SHA-256. Next, put your decrypted executable at `game\EBOOT.elf`
+and run the lift and the build:
 
-## 🤖 about artificial intelligence 
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\lift.ps1
+powershell -ExecutionPolicy Bypass -File tools\lift_spu.ps1
+powershell -ExecutionPolicy Bypass -File tools\build.ps1 -InlineMem
+```
 
-So yeah, of course artificial intelligence helped build this port, and i dont really care in the slightest
-what anyone thinks about that. Fr, the people who criticize it should maybe try making projects of
-their own if theyre so smart, because they never contribute anything to the community rather than just criticising and doing song mods to mm+ but anyone could do that.
-Anyone can complain and keep crying while i complete this project alr?. You are welcome to prove otherwise with code tho, but i know yall could never ❤ xx. 
-And no. You are not cool, mysterious, nonchalant and dont even mention BETTER for refusing to play ports like this, you are just cringe and should retire.
+The result is `build\ReFine.exe`. If you leave out `-InlineMem` you get a development build that compiles faster
+and runs slower, which is handy when you are only changing `src\`. `build.ps1` looks for clang-cl in
+`REFINE_LLVM_BIN` and then in `C:\Program Files\LLVM\bin`.
 
-## 🙏 Credits and license
+To check a build, `tools\smoke.ps1` boots the game, plays part of a song and prints the exit code, any unresolved
+imports, shader failures and frame pacing. More detail is in [docs/BUILD.md](docs/BUILD.md).
 
-Our code is under the [MIT License](LICENSE). Third-party code and its licenses are listed in
+## Playing
+
+F1 opens the port's menu at any time. On a controller you can hold SELECT for half a second, or press the
+touchpad on PS4 and PS5 pads. The menu has display mode, renderer, internal resolution from 360p to 2160p, frame
+rate, anisotropic filtering, sharpening, audio output and volume, and controller settings including remapping
+and stick dead zones. The game takes keyboard input, controllers through SDL3, and the mouse in its menus.
+
+Some additions are off by default: a judgement offset with an on-screen timing display, skipping the intro
+movie, save backups, F12 screenshots, muting in the background, Discord Rich Presence, and unlocking every song,
+module and item. The hold sound, which plays a sustained tone made from a sound on your disc while you hold a
+note, is on by default and can be turned off under Audio.
+
+Settings live in `%LOCALAPPDATA%\ReFine\refine.ini`. Saves and logs are kept in the same folder, and nothing is
+written next to the executable.
+
+## Mods
+
+A mod is a folder inside `mods\` next to the executable. It holds a `mod.ini` (title, author, version,
+description, game and priority) and a `rom\` folder laid out like the disc's `PS3_GAME\USRDIR`. When the game
+opens a file, the first enabled mod that provides it wins, ordered by priority and then by folder name. Mods are
+turned on and off in the Mods tab, and changes take effect after a restart.
+
+## Known issues
+
+- Above 30 fps the short hair pieces and the chest physics still update 30 times per second and are blended
+  between updates. Cloth has not been checked in every song, and not every song has been checked at high frame
+  rates.
+- At 60 fps a few frames still arrive unevenly. With V-Sync on, a frame rate that does not divide the monitor's
+  refresh rate (120 on a 180 Hz screen, for example) looks uneven. Use `display` instead.
+- `display` only reads the main monitor, so it can pick the wrong rate if the window is on another one.
+- Vibration, remapping and double stars have not been fully tested on physical controllers.
+- Testing has been limited to a few PCs. Machines with little memory and install paths with non-ASCII
+  characters have not been tried.
+
+## Repository layout
+
+- `src/` is the port's own code: game hooks, timing and interpolation, input, mods and the settings menu
+  (`src/port_menu`, built with RmlUi).
+- `patches/` holds numbered patches applied on top of ps3recomp, which is pinned as a submodule in `external/`.
+- `config/` lists the function hooks and instruction patches the lifter applies, identified by address and hash.
+- `tools/` has the lift, build, test and measurement scripts, and the installer.
+- `third_party/` contains bundled libraries and fonts with their licenses.
+- `docs/` covers building, the installer and video decoding.
+
+## Contributing
+
+Generated code is never edited by hand. Fixes go in `src/`, in `config/`, or in a new numbered patch under
+`patches/`, followed by a rebuild. Nothing from the game can go into git: no executables, firmware, assets,
+logs, captures or saves. `tools\install_hooks.ps1` installs a pre-commit hook that rejects those files. RPCS3 is
+GPL-2.0 and is only used to compare behaviour, so do not copy its code into this repository.
+
+## License
+
+Re:Fine's own code is released under the [MIT License](LICENSE). Third-party code and its licenses are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-- [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT): the static recompiler and runtime this
-  port is built on.
-- [ico-recomp](https://github.com/feanor-noldorin/ico-recomp) (MIT) and the
-  [JonathanDC64 fork of ps3recomp](https://github.com/JonathanDC64/ps3recomp): fixes and ideas we adapted.
-- [SDL3](https://github.com/libsdl-org/SDL) (zlib), [FFmpeg](https://ffmpeg.org/) (LGPL-3.0, separate DLLs),
-  [RmlUi](https://github.com/mikke89/RmlUi) (MIT), FreeType (FTL), DirectX Shader Compiler,
-  Vulkan-Headers and stb.
-- Fonts: Inter, Barlow, Chakra Petch, Delagothic and IBM Plex Mono (SIL OFL 1.1).
-- [RPCS3](https://rpcs3.net/) (GPL-2.0) is used only as an external reference for behaviour. It is
-  neither bundled nor linked, and no RPCS3 code is copied here.
-
-Thanks to the ps3recomp, ico-recomp and RPCS3 projects, and to everyone keeping this game alive. 💙
-
-<!-- ART SLOT: footer banner (about 1280x240). Own art only. Uncomment when ready:
-<p align="center"><img src="FOOTER_URL" alt="" width="100%"></p>
--->
+The port is built on [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT) and adapts fixes from
+[ico-recomp](https://github.com/feanor-noldorin/ico-recomp) and
+[JonathanDC64's fork of ps3recomp](https://github.com/JonathanDC64/ps3recomp). It uses SDL3, FFmpeg (LGPL-3.0,
+as separate DLLs), RmlUi, FreeType, the DirectX Shader Compiler, Vulkan-Headers and stb, and the fonts Inter,
+Barlow, Chakra Petch, Delagothic One and IBM Plex Mono (SIL OFL 1.1). Hatsune Miku and Project DIVA are
+trademarks of their respective owners.
